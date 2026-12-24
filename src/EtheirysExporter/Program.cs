@@ -47,7 +47,8 @@ internal static class Program
         }
 
         GameData data;
-        try { data = new GameData(sqpack); }
+        try { // CacheFileResources=false: Lumina otherwise keeps weak references to every opened file resource.
+            data = new GameData(sqpack, new LuminaOptions { CacheFileResources = false }); }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"Could not open game data at {sqpack}: {ex.Message}");
@@ -84,23 +85,40 @@ internal static class Program
             var allById = all.ToDictionary(t => t.Id);
             var summaries = new List<ZoneSummary>();
 
+            var total = System.Diagnostics.Stopwatch.StartNew();
+            var skipped = 0;
             for (var n = 0; n < selected.Count; n++)
             {
                 var t = selected[n];
                 var label = $"[{n + 1}/{selected.Count}] {t.Id} {t.Name} ({t.PlaceName})";
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    var s = exporter.Export(t, outRoot, allById);
+                    ZoneSummary s;
+                    if (opt.SkipExisting && ZoneExporter.IsExported(t, outRoot))
+                    {
+                        s = exporter.LoadExisting(t, outRoot, allById);
+                        skipped++;
+                        Console.WriteLine($"{label}: already exported, skipped ({s.Width}x{s.Depth} cells)");
+                    }
+                    else
+                    {
+                        Console.Write($"{label} ... ");
+                        Console.Out.Flush();
+                        s = exporter.Export(t, outRoot, allById);
+                        var warn = s.Warnings.Count > 0 ? $", {s.Warnings.Count} warning(s)" : "";
+                        Console.WriteLine($"{s.Status}, {s.Width}x{s.Depth} cells, terrain={(s.HasTerrain ? "yes" : "no")}, collision={(s.HasCollision ? "yes" : "no")}, exits={s.ExitCount}{warn}, {sw.Elapsed.TotalSeconds:0.0}s, memory {MemoryMb():0} MB");
+                        foreach (var w in s.Warnings.Take(8)) Console.WriteLine("      - " + w);
+                    }
                     summaries.Add(s);
-                    var warn = s.Warnings.Count > 0 ? $", {s.Warnings.Count} warning(s)" : "";
-                    Console.WriteLine($"{label}: {s.Status}, {s.Width}x{s.Depth} cells, terrain={(s.HasTerrain ? "yes" : "no")}, collision={(s.HasCollision ? "yes" : "no")}, exits={s.ExitCount}{warn}");
-                    foreach (var w in s.Warnings.Take(5)) Console.WriteLine("      - " + w);
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine($"{label}: FAILED ({ex.Message})");
                     summaries.Add(new ZoneSummary { TerritoryId = t.Id, Folder = "zones/" + t.Folder, Name = t.Name, PlaceName = t.PlaceName, Status = "failed", Warnings = { ex.ToString() } });
                 }
+                exporter.ReleaseZoneResources();
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: true);
             }
 
             var exported = summaries.Where(s => s.Status != "failed").Select(s => s.TerritoryId).ToHashSet();
@@ -117,9 +135,16 @@ internal static class Program
             });
 
             var failed = summaries.Count(s => s.Status == "failed");
-            Console.WriteLine($"Done. {summaries.Count - failed} exported, {failed} failed. Output: {outRoot}");
+            Console.WriteLine($"Done. {summaries.Count - failed - skipped} exported, {skipped} skipped (already exported), {failed} failed in {total.Elapsed.TotalMinutes:0.0} min. Output: {outRoot}");
             return failed == 0 ? 0 : 1;
         }
+    }
+
+    private static double MemoryMb()
+    {
+        using var proc = System.Diagnostics.Process.GetCurrentProcess();
+        proc.Refresh();
+        return proc.WorkingSet64 / (1024.0 * 1024.0);
     }
 
     private static bool IsInside(string child, string parent)

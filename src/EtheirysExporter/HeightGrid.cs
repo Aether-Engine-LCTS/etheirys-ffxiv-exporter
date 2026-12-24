@@ -7,6 +7,12 @@ namespace EtheirysExporter;
 /// (OriginX + i + 0.5, OriginZ + j + 0.5), i.e. the centre of Minecraft block (i, j) when
 /// 1 block = 1 yalm and the zone is offset so that OriginX/OriginZ land on block corners.
 /// Heights are stored top-down: Layer 0 is the highest walkable (upward-facing) surface.
+///
+/// Memory layout (flat primitive arrays, no per-cell heap objects):
+///  - every cell keeps its highest hit so far in <c>_topY/_topKind/_topFacing</c>;
+///  - lower hits (cells crossed by more than one surface: bridges, overhangs, duplicate
+///    terrain/collision copies) go into a compact append-only pool chained per cell.
+/// On typical terrain the pool stays small compared with the grid itself.
 /// </summary>
 internal sealed class HeightGrid
 {
@@ -24,13 +30,25 @@ internal sealed class HeightGrid
     /// <summary>Number of distinct walkable surfaces found in the cell (before capping at Layers).</summary>
     public byte[] LayerCounts { get; }
 
-    // scratch: all hits per cell during rasterization
-    private readonly List<Hit>?[] _hits;
+    // inline highest hit per cell
+    private readonly float[] _topY;
+    private readonly byte[] _topKind;
+    private readonly sbyte[] _topFacing; // sbyte.MinValue = cell has no hit yet
+    private const sbyte Empty = sbyte.MinValue;
 
-    private readonly record struct Hit(float Y, byte Kind, sbyte Facing);
+    // pool of lower hits: parallel arrays + per-cell singly linked chains (descending insertion order irrelevant)
+    private float[] _poolY = Array.Empty<float>();
+    private byte[] _poolKind = Array.Empty<byte>();
+    private sbyte[] _poolFacing = Array.Empty<sbyte>();
+    private int[] _poolNext = Array.Empty<int>();
+    private int _poolCount;
+    private int[]? _chainHead; // allocated lazily on the first lower hit; -1 = none
 
     /// <summary>+1 / -1: which geometric normal Y sign means "faces up" for this data; 0 = keep both sides.</summary>
     public int UpSign { get; set; }
+
+    /// <summary>Number of lower hits stored in the sparse pool (diagnostics).</summary>
+    public int PooledHits => _poolCount;
 
     public HeightGrid(float originX, float originZ, int width, int depth, int layers = 2)
     {
@@ -40,11 +58,15 @@ internal sealed class HeightGrid
         Width = width;
         Depth = depth;
         Layers = Math.Max(1, layers);
-        Heights = new float[Layers * width * depth];
-        Kinds = new byte[Layers * width * depth];
+        var cells = checked(width * depth);
+        Heights = new float[checked(Layers * cells)];
+        Kinds = new byte[Layers * cells];
         Array.Fill(Heights, Void);
-        LayerCounts = new byte[width * depth];
-        _hits = new List<Hit>?[width * depth];
+        LayerCounts = new byte[cells];
+        _topY = new float[cells];
+        _topKind = new byte[cells];
+        _topFacing = new sbyte[cells];
+        Array.Fill(_topFacing, Empty);
     }
 
     public int Index(int layer, int i, int j) => (layer * Depth + j) * Width + i;
@@ -58,6 +80,54 @@ internal sealed class HeightGrid
     public void Rasterize(IEnumerable<Tri> tris)
     {
         foreach (var t in tris) RasterizeTriangle(t);
+    }
+
+    /// <summary>Rasterizes triangles, optionally transformed into world space first.</summary>
+    public void Rasterize(IEnumerable<Tri> tris, Matrix4x4 transform, SurfaceKind? kind = null)
+    {
+        foreach (var t in tris) RasterizeTriangle(t.Transform(transform, kind));
+    }
+
+    private void Record(int cell, float y, byte kind, sbyte facing)
+    {
+        var tf = _topFacing[cell];
+        if (tf == Empty)
+        {
+            _topY[cell] = y; _topKind[cell] = kind; _topFacing[cell] = facing;
+            return;
+        }
+        if (y > _topY[cell])
+        {
+            // new highest hit: demote the previous top into the pool
+            PushLower(cell, _topY[cell], _topKind[cell], tf);
+            _topY[cell] = y; _topKind[cell] = kind; _topFacing[cell] = facing;
+            return;
+        }
+        PushLower(cell, y, kind, facing);
+    }
+
+    private void PushLower(int cell, float y, byte kind, sbyte facing)
+    {
+        _chainHead ??= CreateHead();
+        if (_poolCount == _poolY.Length)
+        {
+            var n = _poolY.Length == 0 ? 1024 : checked(_poolY.Length * 2);
+            Array.Resize(ref _poolY, n);
+            Array.Resize(ref _poolKind, n);
+            Array.Resize(ref _poolFacing, n);
+            Array.Resize(ref _poolNext, n);
+        }
+        var k = _poolCount++;
+        _poolY[k] = y; _poolKind[k] = kind; _poolFacing[k] = facing;
+        _poolNext[k] = _chainHead[cell];
+        _chainHead[cell] = k;
+    }
+
+    private int[] CreateHead()
+    {
+        var h = new int[Width * Depth];
+        Array.Fill(h, -1);
+        return h;
     }
 
     private void RasterizeTriangle(in Tri t)
@@ -78,11 +148,18 @@ internal sealed class HeightGrid
         var i1 = Math.Min(Width - 1, (int)MathF.Ceiling(maxX - OriginX - 0.5f));
         var j0 = Math.Max(0, (int)MathF.Floor(minZ - OriginZ - 0.5f));
         var j1 = Math.Min(Depth - 1, (int)MathF.Ceiling(maxZ - OriginZ - 0.5f));
+        if (i0 > i1 || j0 > j1) return;
+
+        // Y component of (B-A) x (C-A); its sign tells which way the face points.
+        var ny = (t.B.Z - t.A.Z) * (t.C.X - t.A.X) - (t.B.X - t.A.X) * (t.C.Z - t.A.Z);
+        var facing = (sbyte)(ny > 0 ? 1 : ny < 0 ? -1 : 0);
+        var kind = (byte)t.Kind;
 
         const float eps = -1e-5f;
         for (var j = j0; j <= j1; j++)
         {
             var pz = CellCenterZ(j);
+            var row = j * Width;
             for (var i = i0; i <= i1; i++)
             {
                 var px = CellCenterX(i);
@@ -92,13 +169,29 @@ internal sealed class HeightGrid
                 if (w0 < eps || w1 < eps || w2 < eps) continue;
                 var y = w0 * t.A.Y + w1 * t.B.Y + w2 * t.C.Y;
                 if (!float.IsFinite(y)) continue;
-                // Y component of (B-A) x (C-A); its sign tells which way the face points.
-                var ny = (t.B.Z - t.A.Z) * (t.C.X - t.A.X) - (t.B.X - t.A.X) * (t.C.Z - t.A.Z);
-                var facing = (sbyte)(ny > 0 ? 1 : ny < 0 ? -1 : 0);
-                var cell = j * Width + i;
-                (_hits[cell] ??= new List<Hit>(4)).Add(new Hit(y, (byte)t.Kind, facing));
+                Record(row + i, y, kind, facing);
             }
         }
+    }
+
+    /// <summary>
+    /// Counts geometric normal signs weighted by triangle area is not needed; this tallies triangles whose
+    /// face normal points to +Y vs -Y, so terrain plates (which face up) can calibrate winding.
+    /// </summary>
+    public static (int positive, int negative) WindingTally(IEnumerable<Tri> tris) => WindingTally(tris, Matrix4x4.Identity);
+
+    public static (int positive, int negative) WindingTally(IEnumerable<Tri> tris, Matrix4x4 transform)
+    {
+        int pos = 0, neg = 0;
+        var identity = transform.IsIdentity;
+        foreach (var t0 in tris)
+        {
+            var t = identity ? t0 : t0.Transform(transform);
+            var ny = (t.B.Z - t.A.Z) * (t.C.X - t.A.X) - (t.B.X - t.A.X) * (t.C.Z - t.A.Z);
+            if (ny > 1e-9f) pos++;
+            else if (ny < -1e-9f) neg++;
+        }
+        return (pos, neg);
     }
 
     /// <summary>
@@ -109,61 +202,80 @@ internal sealed class HeightGrid
     /// which gives the "highest walkable" surface in layer 0 and the surface beneath an overhang
     /// or bridge in lower layers.
     /// </summary>
-    /// <summary>
-    /// Counts geometric normal signs weighted by triangle area is not needed; this tallies triangles whose
-    /// face normal points to +Y vs -Y, so terrain plates (which face up) can calibrate winding.
-    /// </summary>
-    public static (int positive, int negative) WindingTally(IEnumerable<Tri> tris)
-    {
-        int pos = 0, neg = 0;
-        foreach (var t in tris)
-        {
-            var ny = (t.B.Z - t.A.Z) * (t.C.X - t.A.X) - (t.B.X - t.A.X) * (t.C.Z - t.A.Z);
-            if (ny > 1e-9f) pos++;
-            else if (ny < -1e-9f) neg++;
-        }
-        return (pos, neg);
-    }
-
     public void Resolve(float mergeTolerance = 0.05f)
     {
-        for (var cell = 0; cell < _hits.Length; cell++)
+        var cells = Width * Depth;
+        // scratch buffers reused for every cell (sorted descending by Y)
+        var ys = new float[16];
+        var kinds = new byte[16];
+        var facings = new sbyte[16];
+        var dys = new float[16];
+        var dkinds = new byte[16];
+
+        for (var cell = 0; cell < cells; cell++)
         {
-            var hits = _hits[cell];
-            if (hits is null || hits.Count == 0) continue;
-            if (UpSign != 0)
+            if (_topFacing[cell] == Empty) continue;
+            var n = 0;
+            Add(ref ys, ref kinds, ref facings, ref n, _topY[cell], _topKind[cell], _topFacing[cell]);
+            if (_chainHead != null)
+                for (var k = _chainHead[cell]; k >= 0; k = _poolNext[k])
+                    Add(ref ys, ref kinds, ref facings, ref n, _poolY[k], _poolKind[k], _poolFacing[k]);
+
+            // insertion sort, descending Y (lists are tiny)
+            for (var a = 1; a < n; a++)
+            {
+                float y = ys[a]; byte kd = kinds[a]; sbyte f = facings[a];
+                var b = a - 1;
+                while (b >= 0 && ys[b] < y) { ys[b + 1] = ys[b]; kinds[b + 1] = kinds[b]; facings[b + 1] = facings[b]; b--; }
+                ys[b + 1] = y; kinds[b + 1] = kd; facings[b + 1] = f;
+            }
+
+            var m = 0;
+            for (var a = 0; a < n; a++)
             {
                 // Drop downward-facing surfaces (ceilings, undersides of bridges/arches) so the
                 // stored layers are walkable tops only.
-                hits.RemoveAll(h => h.Facing != 0 && h.Facing != UpSign);
-                if (hits.Count == 0) { _hits[cell] = null; continue; }
-            }
-            hits.Sort((p, q) => q.Y.CompareTo(p.Y));
-
-            var distinct = new List<Hit>();
-            foreach (var h in hits)
-            {
-                if (distinct.Count > 0 && MathF.Abs(distinct[^1].Y - h.Y) <= mergeTolerance)
+                if (UpSign != 0 && facings[a] != 0 && facings[a] != UpSign) continue;
+                if (m > 0 && MathF.Abs(dys[m - 1] - ys[a]) <= mergeTolerance)
                 {
                     // Prefer placed-structure / terrain-plate labels over terrain collision copies.
-                    var prev = distinct[^1];
-                    if (Priority(h.Kind) > Priority(prev.Kind)) distinct[^1] = prev with { Kind = h.Kind };
+                    if (Priority(kinds[a]) > Priority(dkinds[m - 1])) dkinds[m - 1] = kinds[a];
                     continue;
                 }
-                distinct.Add(h);
+                if (m == dys.Length) { Array.Resize(ref dys, m * 2); Array.Resize(ref dkinds, m * 2); }
+                dys[m] = ys[a]; dkinds[m] = kinds[a]; m++;
             }
+            if (m == 0) continue;
 
-            LayerCounts[cell] = (byte)Math.Min(255, distinct.Count);
+            LayerCounts[cell] = (byte)Math.Min(255, m);
             var j = cell / Width;
             var i = cell % Width;
-            for (var l = 0; l < Layers && l < distinct.Count; l++)
+            for (var l = 0; l < Layers && l < m; l++)
             {
                 var idx = Index(l, i, j);
-                Heights[idx] = distinct[l].Y;
-                Kinds[idx] = distinct[l].Kind;
+                Heights[idx] = dys[l];
+                Kinds[idx] = dkinds[l];
             }
-            _hits[cell] = null;
         }
+
+        // release rasterization scratch
+        _poolY = Array.Empty<float>();
+        _poolKind = Array.Empty<byte>();
+        _poolFacing = Array.Empty<sbyte>();
+        _poolNext = Array.Empty<int>();
+        _chainHead = null;
+        _poolCount = 0;
+    }
+
+    private static void Add(ref float[] ys, ref byte[] kinds, ref sbyte[] facings, ref int n, float y, byte kind, sbyte facing)
+    {
+        if (n == ys.Length)
+        {
+            Array.Resize(ref ys, n * 2);
+            Array.Resize(ref kinds, n * 2);
+            Array.Resize(ref facings, n * 2);
+        }
+        ys[n] = y; kinds[n] = kind; facings[n] = facing; n++;
     }
 
     private static int Priority(byte kind) => kind switch

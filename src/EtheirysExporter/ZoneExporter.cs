@@ -26,13 +26,61 @@ internal sealed class ZoneSummary
     public List<string> Warnings { get; set; } = new();
 }
 
+/// <summary>Axis-aligned rectangle on the XZ plane.</summary>
+internal struct Rect2
+{
+    public float MinX, MinZ, MaxX, MaxZ;
+    public bool Valid;
+
+    public void Include(float x0, float z0, float x1, float z1)
+    {
+        if (!float.IsFinite(x0) || !float.IsFinite(z0) || !float.IsFinite(x1) || !float.IsFinite(z1)) return;
+        if (x1 < x0) (x0, x1) = (x1, x0);
+        if (z1 < z0) (z0, z1) = (z1, z0);
+        if (!Valid) { MinX = x0; MaxX = x1; MinZ = z0; MaxZ = z1; Valid = true; return; }
+        MinX = MathF.Min(MinX, x0); MaxX = MathF.Max(MaxX, x1);
+        MinZ = MathF.Min(MinZ, z0); MaxZ = MathF.Max(MaxZ, z1);
+    }
+
+    public void Include(Bounds3 b) => Include(b.Min.X, b.Min.Z, b.Max.X, b.Max.Z);
+    public void Include(Vector3 p) => Include(p.X, p.Z, p.X, p.Z);
+    public void Include(in Rect2 r) { if (r.Valid) { Include(r.MinX, r.MinZ, r.MinX, r.MinZ); Include(r.MaxX, r.MaxZ, r.MaxX, r.MaxZ); } }
+
+    public readonly float CenterX => (MinX + MaxX) / 2;
+    public readonly float CenterZ => (MinZ + MaxZ) / 2;
+
+    public readonly bool Intersects(in Rect2 o) =>
+        Valid && o.Valid && o.MaxX >= MinX && o.MinX <= MaxX && o.MaxZ >= MinZ && o.MinZ <= MaxZ;
+
+    public readonly Rect2 Expanded(float m) => Valid
+        ? new Rect2 { MinX = MinX - m, MaxX = MaxX + m, MinZ = MinZ - m, MaxZ = MaxZ + m, Valid = true }
+        : this;
+
+    public readonly Rect2 ClippedTo(in Rect2 o) => new()
+    {
+        MinX = MathF.Max(MinX, o.MinX), MaxX = MathF.Min(MaxX, o.MaxX),
+        MinZ = MathF.Max(MinZ, o.MinZ), MaxZ = MathF.Min(MaxZ, o.MaxZ),
+        Valid = true,
+    };
+
+    public override readonly string ToString() => $"[{MinX:0}..{MaxX:0}] x [{MinZ:0}..{MaxZ:0}]";
+}
+
 internal sealed class ZoneExporter
 {
+    /// <summary>Hard cap on either grid dimension (4096 x 4096 = 16.7M cells).</summary>
+    public const int MaxGridDimension = 4096;
+    /// <summary>How far (yalms) placed geometry may extend past the terrain / list.pcb core and still grow the grid.</summary>
+    private const float CoreMargin = 256f;
+
     private readonly IGameSource _src;
     private readonly LayoutReader? _layouts;
     private readonly Options _opt;
     private readonly Dictionary<uint, LayoutContents> _layoutCache = new();
+
+    // Per-zone cache of placed collision meshes (cleared after every zone).
     private readonly Dictionary<string, List<Tri>?> _pcbCache = new(StringComparer.OrdinalIgnoreCase);
+    private long _pcbCacheTriangles;
 
     public List<ZoneLineRecord> ZoneLines { get; } = new();
 
@@ -51,10 +99,23 @@ internal sealed class ZoneExporter
         return l;
     }
 
+    /// <summary>Drops per-zone caches so memory does not accumulate across the whole-world export.</summary>
+    public void ReleaseZoneResources()
+    {
+        _pcbCache.Clear();
+        _pcbCacheTriangles = 0;
+        _layouts?.ClearCaches();
+    }
+
+    private byte[]? ReadBytesSafe(string path, List<string> warnings)
+    {
+        try { return _src.ReadBytes(path); }
+        catch (Exception ex) { warnings.Add($"{path}: {ex.Message}"); return null; }
+    }
+
     private List<Tri>? LoadPcb(string path, SurfaceKind kind, List<string> warnings)
     {
-        var key = kind + ":" + path;
-        if (_pcbCache.TryGetValue(key, out var cached)) return cached;
+        if (_pcbCache.TryGetValue(path, out var cached)) return cached;
         List<Tri>? tris = null;
         try
         {
@@ -69,30 +130,50 @@ internal sealed class ZoneExporter
         {
             warnings.Add($"{path}: {ex.Message}");
         }
-        if (_pcbCache.Count > 4000) _pcbCache.Clear();
-        _pcbCache[key] = tris;
+        // keep at most ~4M cached triangles (~160 MB) per zone
+        if (_pcbCacheTriangles > 4_000_000) { _pcbCache.Clear(); _pcbCacheTriangles = 0; }
+        _pcbCache[path] = tris;
+        _pcbCacheTriangles += tris?.Count ?? 0;
         return tris;
     }
 
-    public ZoneSummary Export(TerritoryInfo t, string outRoot, IReadOnlyDictionary<uint, TerritoryInfo> allById)
+    /// <summary>Candidate sqpack paths for a placed collision asset as referenced from a layout.</summary>
+    internal static IEnumerable<string> PlacedPathCandidates(string raw, string basePath)
     {
-        var warnings = new List<string>();
-        var summary = new ZoneSummary
+        var p = raw.Replace('\\', '/').Trim().Trim('\0').Trim().ToLowerInvariant().TrimStart('/');
+        if (p.Length == 0) yield break;
+        var seen = new HashSet<string>();
+        var list = new List<string> { p };
+        if (!p.EndsWith(".pcb", StringComparison.Ordinal)) list.Add(p + ".pcb");
+        if (!p.StartsWith("bg/", StringComparison.Ordinal) && !p.StartsWith("bgcommon/", StringComparison.Ordinal))
         {
-            TerritoryId = t.Id, Folder = "zones/" + t.Folder, Name = t.Name, PlaceName = t.PlaceName,
-        };
-        var dir = Path.Combine(outRoot, "zones", t.Folder);
-        Directory.CreateDirectory(dir);
+            list.Add(basePath + p);
+            if (!p.EndsWith(".pcb", StringComparison.Ordinal)) list.Add(basePath + p + ".pcb");
+        }
+        foreach (var c in list) if (seen.Add(c)) yield return c;
+    }
 
-        // 1. Terrain plates
-        TerrainResult? terrain = null;
-        try { terrain = TerrainLoader.Load(_src, t.BasePath, warnings); }
-        catch (Exception ex) { warnings.Add($"terrain: {ex.Message}"); }
-        if (terrain is null) warnings.Add("no bgplate/terrain.tera (normal for cities; collision supplies the surfaces)");
+    private string? ResolvePlacedPath(string raw, string basePath)
+    {
+        foreach (var c in PlacedPathCandidates(raw, basePath))
+        {
+            if (_pcbCache.ContainsKey(c)) return c;
+            if (_src.Exists(c)) return c;
+        }
+        return null;
+    }
 
-        // 2. Terrain collision chunks (tr*.pcb) via collision/list.pcb
-        var terrainCollision = new List<Tri>();
-        Bounds3? listBounds = null;
+    private sealed class TerrainChunk
+    {
+        public string Path = "";
+        public string ListedAs = "";
+        public Bounds3? Bounds;
+    }
+
+    private List<TerrainChunk> ReadTerrainChunks(TerritoryInfo t, out Bounds3? listBounds, List<string> warnings)
+    {
+        var chunks = new List<TerrainChunk>();
+        listBounds = null;
         var listPath = t.BasePath + "collision/list.pcb";
         try
         {
@@ -103,82 +184,326 @@ internal sealed class ZoneExporter
                 listBounds = list.Bounds;
                 foreach (var e in list.Entries)
                 {
-                    var chunk = LoadPcb(t.BasePath + "collision/" + e.FileName, SurfaceKind.TerrainCollision, warnings);
-                    if (chunk is null) { warnings.Add($"{e.FileName}: listed in list.pcb but not found"); continue; }
-                    terrainCollision.AddRange(chunk);
+                    var found = new TerrainChunk { ListedAs = e.FileName, Bounds = e.Bounds };
+                    foreach (var name in e.FileNameCandidates)
+                    {
+                        var path = t.BasePath + "collision/" + name;
+                        if (_src.Exists(path)) { found.Path = path; break; }
+                    }
+                    if (found.Path.Length == 0)
+                        warnings.Add($"{e.FileName}: listed in list.pcb but not found (tried {string.Join(", ", e.FileNameCandidates)})");
+                    chunks.Add(found);
                 }
             }
         }
         catch (Exception ex) { warnings.Add($"{listPath}: {ex.Message}"); }
+        return chunks;
+    }
 
-        // 3. Placed object collision from layouts
+    private List<Tri>? LoadChunk(TerrainChunk c, List<string> warnings) =>
+        c.Path.Length == 0 ? null : LoadPcb(c.Path, SurfaceKind.TerrainCollision, warnings);
+
+    /// <summary>True if the zone already has a finished export (meta.json is written last).</summary>
+    public static bool IsExported(TerritoryInfo t, string outRoot)
+    {
+        var dir = Path.Combine(outRoot, "zones", t.Folder);
+        return File.Exists(Path.Combine(dir, "meta.json"));
+    }
+
+    /// <summary>For --skip-existing: rebuilds the summary and zone-line records of an already exported zone.</summary>
+    public ZoneSummary LoadExisting(TerritoryInfo t, string outRoot, IReadOnlyDictionary<uint, TerritoryInfo> allById)
+    {
+        var dir = Path.Combine(outRoot, "zones", t.Folder);
+        var summary = new ZoneSummary
+        {
+            TerritoryId = t.Id, Folder = "zones/" + t.Folder, Name = t.Name, PlaceName = t.PlaceName, Status = "skipped",
+        };
+        try
+        {
+            var meta = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(dir, "meta.json")))!;
+            if (meta["heightmap"] is { } hm)
+            {
+                summary.Width = (int)hm["width"]!; summary.Depth = (int)hm["depth"]!;
+                summary.MinX = (float)hm["originX"]!; summary.MinZ = (float)hm["originZ"]!;
+                summary.MaxX = summary.MinX + summary.Width; summary.MaxZ = summary.MinZ + summary.Depth;
+            }
+            else summary.Status = "skipped (no-geometry)";
+            summary.HasTerrain = (bool?)meta["terrain"]?["present"] ?? false;
+            summary.HasCollision = File.Exists(Path.Combine(dir, "heightmap.f32.gz"));
+            if (meta["warnings"] is System.Text.Json.Nodes.JsonArray wa)
+                foreach (var w in wa) if (w != null) summary.Warnings.Add(w.ToString());
+        }
+        catch (Exception ex)
+        {
+            summary.Warnings.Add("could not read existing meta.json: " + ex.Message);
+        }
+        var layouts = LayoutsFor(t);
+        summary.ExitCount = layouts.Exits.Count;
+        foreach (var ex in layouts.Exits) ZoneLines.Add(MakeZoneLine(t, ex, allById));
+        return summary;
+    }
+
+    private ZoneLineRecord MakeZoneLine(TerritoryInfo t, ExitInfo ex, IReadOnlyDictionary<uint, TerritoryInfo> allById)
+    {
+        Vector3? dest = null;
+        if (ex.DestTerritoryId != 0 && allById.TryGetValue(ex.DestTerritoryId, out var dt))
+        {
+            var dl = LayoutsFor(dt);
+            if (dl.InstancePositions.TryGetValue(ex.DestInstanceId, out var dp)) dest = dp;
+        }
+        return new ZoneLineRecord(t.Id, ex.InstanceId, ex.Position.X, ex.Position.Y, ex.Position.Z,
+            ex.DestTerritoryId, ex.DestInstanceId, dest?.X, dest?.Y, dest?.Z, ex.ExitType);
+    }
+
+    private static Rect2 TransformBounds(Bounds3 b, Matrix4x4 m)
+    {
+        var r = new Rect2();
+        for (var k = 0; k < 8; k++)
+        {
+            var c = new Vector3((k & 1) == 0 ? b.Min.X : b.Max.X, (k & 2) == 0 ? b.Min.Y : b.Max.Y, (k & 4) == 0 ? b.Min.Z : b.Max.Z);
+            var w = Vector3.Transform(c, m);
+            r.Include(w);
+        }
+        return r;
+    }
+
+    /// <summary>World-space XZ rectangle covered by the zone's map texture (2048 px, see xivapi MapCoordinates.md).</summary>
+    internal static Rect2? MapBounds(TerritoryInfo t)
+    {
+        if (t.SizeFactor == 0 || t.MapId == 0) return null;
+        var half = 1024f * 100f / t.SizeFactor;
+        var r = new Rect2();
+        r.Include(-t.OffsetX - half, -t.OffsetY - half, -t.OffsetX + half, -t.OffsetY + half);
+        return r;
+    }
+
+    public ZoneSummary Export(TerritoryInfo t, string outRoot, IReadOnlyDictionary<uint, TerritoryInfo> allById)
+    {
+        try { return ExportCore(t, outRoot, allById); }
+        finally { ReleaseZoneResources(); }
+    }
+
+    private ZoneSummary ExportCore(TerritoryInfo t, string outRoot, IReadOnlyDictionary<uint, TerritoryInfo> allById)
+    {
+        var warnings = new List<string>();
+        var summary = new ZoneSummary
+        {
+            TerritoryId = t.Id, Folder = "zones/" + t.Folder, Name = t.Name, PlaceName = t.PlaceName,
+        };
+        var dir = Path.Combine(outRoot, "zones", t.Folder);
+        Directory.CreateDirectory(dir);
+
+        // 1. Terrain plate index (bounds only; plate models are streamed later)
+        TerrainIndex? terrain = null;
+        try { terrain = TerrainLoader.ReadIndex(_src, t.BasePath, warnings); }
+        catch (Exception ex) { warnings.Add($"terrain: {ex.Message}"); }
+        if (terrain is null) warnings.Add("no bgplate/terrain.tera (normal for cities; collision supplies the surfaces)");
+
+        // 2. Terrain collision chunks (tr*.pcb) via collision/list.pcb
+        var chunks = ReadTerrainChunks(t, out var listBounds, warnings);
+
+        // 3. Placed object collision from layouts: resolve paths once, compute world AABBs cheaply.
         var layouts = LayoutsFor(t);
         warnings.AddRange(layouts.Warnings);
-        var structures = new List<Tri>();
         var structureBoxes = new List<object>();
+        var placements = new List<(CollisionPlacement Placement, IGrouping<string, CollisionPlacement> Group, string? Path, Rect2 Bounds)>();
+        var missingPaths = new SortedSet<string>(StringComparer.Ordinal);
         var missingCollision = 0;
         foreach (var group in layouts.Collisions.GroupBy(c => c.Path + "|" + MatKey(c.Transform)))
         {
             var placement = group.First();
-            var mesh = LoadPcb(placement.Path, SurfaceKind.Structure, warnings);
-            if (mesh is null) { missingCollision++; continue; }
-            var world = mesh.Select(tr => tr.Transform(placement.Transform, SurfaceKind.Structure)).ToList();
-            if (world.Count == 0) continue;
-            structures.AddRange(world);
-            var mn = world.Select(w => w.Min).Aggregate(Vector3.Min);
-            var mx = world.Select(w => w.Max).Aggregate(Vector3.Max);
-            structureBoxes.Add(new
+            var path = ResolvePlacedPath(placement.Path, t.BasePath);
+            var bounds = new Rect2();
+            if (path is null) { missingCollision++; missingPaths.Add(placement.Path); }
+            else
             {
-                collision = placement.Path,
-                source = placement.Source,
-                instances = group.Select(g => g.InstanceId).Distinct().ToArray(),
-                position = R(placement.Transform.Translation),
-                min = R(mn),
-                max = R(mx),
-                triangles = world.Count,
-            });
+                try
+                {
+                    var bytes = _src.ReadBytes(path);
+                    if (bytes != null && !PcbReader.IsList(bytes)) bounds = TransformBounds(PcbReader.ReadMeshBounds(bytes), placement.Transform);
+                    else path = null;
+                }
+                catch (Exception ex) { warnings.Add($"{path}: {ex.Message}"); path = null; }
+                if (path is null) { missingCollision++; missingPaths.Add(placement.Path); }
+            }
+            placements.Add((placement, group, path, bounds));
         }
-        if (missingCollision > 0) warnings.Add($"{missingCollision} placed collision file(s) could not be read");
+        if (missingCollision > 0)
+            warnings.Add($"{missingCollision} placed collision file(s) could not be read: " + string.Join(", ", missingPaths.Take(6)) + (missingPaths.Count > 6 ? ", ..." : ""));
 
-        summary.HasTerrain = terrain is { Plates: > 0 };
-        summary.HasCollision = terrainCollision.Count > 0 || structures.Count > 0;
 
-        // 4. Grid bounds: union of terrain plates, list.pcb bounds, collision geometry and layout points.
-        float minX = float.PositiveInfinity, maxX = float.NegativeInfinity, minZ = float.PositiveInfinity, maxZ = float.NegativeInfinity;
-        void Include(float x, float z)
+        // 4. Grid bounds, anchored to the walkable core (terrain plates, else list.pcb chunks).
+        Rect2 core = default;
+        string coreSource = "";
+        if (terrain is { PlateCount: > 0 })
         {
-            if (!float.IsFinite(x) || !float.IsFinite(z)) return;
-            minX = MathF.Min(minX, x); maxX = MathF.Max(maxX, x);
-            minZ = MathF.Min(minZ, z); maxZ = MathF.Max(maxZ, z);
+            var prects = new List<Rect2>();
+            foreach (var pl in terrain.Plates)
+            {
+                var r = new Rect2();
+                r.Include(pl.CenterX - terrain.PlateSize / 2f, pl.CenterZ - terrain.PlateSize / 2f, pl.CenterX + terrain.PlateSize / 2f, pl.CenterZ + terrain.PlateSize / 2f);
+                prects.Add(r);
+            }
+            core = RobustUnion(prects, out var droppedPlates);
+            if (core.Valid) coreSource = "terrain plates";
+            if (droppedPlates > 0) warnings.Add($"{droppedPlates} terrain plate(s) far from the rest of the zone ignored for grid bounds");
         }
-        if (terrain?.Bounds is { } tb) { Include(tb.Min.X, tb.Min.Z); Include(tb.Max.X, tb.Max.Z); }
-        if (listBounds is { } lb && lb.Max.X > lb.Min.X) { Include(lb.Min.X, lb.Min.Z); Include(lb.Max.X, lb.Max.Z); }
-        foreach (var tr in terrainCollision) { Include(tr.Min.X, tr.Min.Z); Include(tr.Max.X, tr.Max.Z); }
-        foreach (var tr in structures) { Include(tr.Min.X, tr.Min.Z); Include(tr.Max.X, tr.Max.Z); }
-        foreach (var p in layouts.InstancePositions.Values) Include(p.X, p.Z);
+        if (!core.Valid)
+        {
+            // Union of the list.pcb chunk rectangles, ignoring chunks far from the median chunk centre.
+            var crects = new List<Rect2>();
+            foreach (var c in chunks)
+                if (c.Bounds is { } cb && cb.Max.X >= cb.Min.X && cb.Max.Z >= cb.Min.Z) { var r = new Rect2(); r.Include(cb); crects.Add(r); }
+            core = RobustUnion(crects, out var droppedChunks);
+            if (core.Valid)
+            {
+                coreSource = "list.pcb chunk bounds";
+                if (droppedChunks > 0) warnings.Add($"{droppedChunks} list.pcb chunk(s) far from the rest of the zone ignored for grid bounds");
+            }
+            else if (listBounds is { } lb && lb.Max.X > lb.Min.X && lb.Max.Z > lb.Min.Z) { core.Include(lb); coreSource = "list.pcb bounds"; }
+        }
+
+        Rect2 gridRect = default;
+        if (core.Valid)
+        {
+            gridRect = core;
+            // chunk geometry can stick out slightly past the nominal plate/list bounds
+            foreach (var c in chunks)
+            {
+                if (c.Bounds is not { } cb) continue;
+                var cr = new Rect2(); cr.Include(cb);
+                if (cr.Intersects(core.Expanded(CoreMargin))) gridRect.Include(cr.ClippedTo(core.Expanded(CoreMargin)));
+            }
+            var limit = core.Expanded(CoreMargin);
+            var ignored = 0;
+            foreach (var p in placements)
+            {
+                if (!p.Bounds.Valid) continue;
+                if (p.Bounds.Intersects(limit)) gridRect.Include(p.Bounds.ClippedTo(limit));
+                else ignored++;
+            }
+            foreach (var pos in layouts.InstancePositions.Values)
+            {
+                var pr = new Rect2(); pr.Include(pos);
+                if (pr.Intersects(limit)) gridRect.Include(pos);
+            }
+            if (ignored > 0)
+                warnings.Add($"{ignored} placed collision mesh(es) lie more than {CoreMargin:0} yalms outside the {coreSource} {core} (skybox/background); they do not expand the grid");
+        }
+        else
+        {
+            // No terrain and no list.pcb: fall back to placed geometry + layout points, dropping far outliers
+            // around the median placement centre, and clamp to the map's playable rectangle when available.
+            var rects = placements.Where(p => p.Bounds.Valid).Select(p => p.Bounds).ToList();
+            gridRect = RobustUnion(rects, out var droppedPlaced);
+            if (droppedPlaced > 0) warnings.Add($"{droppedPlaced} placed collision mesh(es) far from the rest of the zone ignored for grid bounds");
+            var limit0 = gridRect.Valid ? gridRect.Expanded(CoreMargin) : (Rect2?)null;
+            foreach (var pos in layouts.InstancePositions.Values)
+            {
+                if (limit0 is { } l0) { var pr = new Rect2(); pr.Include(pos); if (!pr.Intersects(l0)) continue; }
+                gridRect.Include(pos);
+            }
+            if (MapBounds(t) is { } mb && gridRect.Valid)
+            {
+                var mbe = mb.Expanded(CoreMargin);
+                if ((gridRect.MaxX - gridRect.MinX) > (mbe.MaxX - mbe.MinX) || (gridRect.MaxZ - gridRect.MinZ) > (mbe.MaxZ - mbe.MinZ))
+                {
+                    var clipped = gridRect.ClippedTo(mbe);
+                    if (clipped.MaxX > clipped.MinX && clipped.MaxZ > clipped.MinZ)
+                    {
+                        warnings.Add($"grid bounds {gridRect} clamped to map playable area {mbe}");
+                        gridRect = clipped;
+                    }
+                }
+            }
+            if (gridRect.Valid) coreSource = "placed geometry";
+        }
 
         HeightGrid? grid = null;
-        if (float.IsFinite(minX) && maxX > minX && maxZ > minZ)
+        float minX = gridRect.MinX, maxX = gridRect.MaxX, minZ = gridRect.MinZ, maxZ = gridRect.MaxZ;
+        if (gridRect.Valid && maxX > minX && maxZ > minZ)
         {
             minX = MathF.Floor(minX); minZ = MathF.Floor(minZ);
             maxX = MathF.Ceiling(maxX); maxZ = MathF.Ceiling(maxZ);
-            var width = (int)(maxX - minX);
-            var depth = (int)(maxZ - minZ);
-            if ((long)width * depth > _opt.MaxCells)
+            var width = (int)Math.Min(int.MaxValue, maxX - minX);
+            var depth = (int)Math.Min(int.MaxValue, maxZ - minZ);
+            if (width > MaxGridDimension || depth > MaxGridDimension || (long)width * depth > _opt.MaxCells)
             {
-                warnings.Add($"grid {width}x{depth} exceeds --max-cells {_opt.MaxCells}; heightmap skipped");
+                warnings.Add($"grid {width}x{depth} exceeds the limit ({MaxGridDimension}x{MaxGridDimension}, --max-cells {_opt.MaxCells}); heightmap skipped");
             }
             else
             {
                 grid = new HeightGrid(minX, minZ, width, depth, _opt.Layers);
-                var terrainTris = terrain?.Triangles ?? new List<Tri>();
-                var (pos, neg) = HeightGrid.WindingTally(terrainTris.Count > 0 ? terrainTris : terrainCollision.Count > 0 ? terrainCollision : structures);
+
+                // Pass A: calibrate winding (terrain plates face up), streaming and discarding each mesh.
+                int tpos = 0, tneg = 0, cpos = 0, cneg = 0;
+                if (terrain != null)
+                    terrain.ForEachPlate(_src, warnings, (tris, water, shift) =>
+                    {
+                        var (p, n) = HeightGrid.WindingTally(tris, shift);
+                        tpos += p; tneg += n;
+                    }, includeWarnings: true);
+                if (tpos + tneg == 0)
+                {
+                    foreach (var c in chunks)
+                    {
+                        var mesh = LoadChunk(c, warnings);
+                        if (mesh is null) continue;
+                        var (p, n) = HeightGrid.WindingTally(mesh);
+                        cpos += p; cneg += n;
+                    }
+                }
+                var (pos, neg) = tpos + tneg > 0 ? (tpos, tneg) : (cpos, cneg);
+                if (pos + neg == 0)
+                {
+                    foreach (var p in placements)
+                    {
+                        if (p.Path is null) continue;
+                        var mesh = LoadPcb(p.Path, SurfaceKind.Structure, warnings);
+                        if (mesh is null) continue;
+                        var (pp, nn) = HeightGrid.WindingTally(mesh, p.Placement.Transform);
+                        pos += pp; neg += nn;
+                    }
+                }
                 grid.UpSign = pos == neg ? 0 : pos > neg ? 1 : -1;
 
-                grid.Rasterize(terrainTris);
-                if (terrain != null) grid.Rasterize(terrain.Water);
-                grid.Rasterize(terrainCollision);
-                grid.Rasterize(structures);
+                // Pass B: rasterize, streaming each plate / chunk / placed mesh and discarding it right away.
+                if (terrain != null)
+                {
+                    var plateWarnings = new List<string>();
+                    terrain.ForEachPlate(_src, plateWarnings, (tris, water, shift) =>
+                    {
+                        grid.Rasterize(tris, shift, SurfaceKind.Terrain);
+                        grid.Rasterize(water, shift, SurfaceKind.Water);
+                    }, includeWarnings: false);
+                }
+                foreach (var c in chunks)
+                {
+                    var mesh = LoadChunk(c, warnings);
+                    if (mesh is null) continue;
+                    grid.Rasterize(mesh);
+                }
+                foreach (var p in placements)
+                {
+                    var placement = p.Placement;
+                    var mesh = p.Path is null ? null : LoadPcb(p.Path, SurfaceKind.Structure, warnings);
+                    if (mesh is null) continue;
+                    var world = mesh!.Select(tr => tr.Transform(placement.Transform, SurfaceKind.Structure)).ToList();
+                    if (world.Count == 0) continue;
+                    grid.Rasterize(world);
+                    var mn = world.Select(w => w.Min).Aggregate(Vector3.Min);
+                    var mx2 = world.Select(w => w.Max).Aggregate(Vector3.Max);
+                    structureBoxes.Add(new
+                    {
+                        collision = placement.Path,
+                        source = placement.Source,
+                        instances = p.Group.Select(g => g.InstanceId).Distinct().ToArray(),
+                        position = R(placement.Transform.Translation),
+                        min = R(mn),
+                        max = R(mx2),
+                        triangles = world.Count,
+                    });
+                }
                 grid.Resolve();
                 grid.RelabelTerrainCollision();
             }
@@ -187,6 +512,9 @@ internal sealed class ZoneExporter
         {
             warnings.Add("no terrain, collision or layout geometry found; nothing to rasterize");
         }
+
+        summary.HasTerrain = terrain is { PlateCount: > 0 };
+        summary.HasCollision = chunks.Any(c => c.Path.Length > 0) || structureBoxes.Count > 0;
 
         // 5. Write heightmaps
         object? heightmapHeader = null;
@@ -245,14 +573,8 @@ internal sealed class ZoneExporter
         var exits = new List<object>();
         foreach (var ex in layouts.Exits)
         {
-            Vector3? dest = null;
-            if (ex.DestTerritoryId != 0 && allById.TryGetValue(ex.DestTerritoryId, out var dt))
-            {
-                var dl = LayoutsFor(dt);
-                if (dl.InstancePositions.TryGetValue(ex.DestInstanceId, out var dp)) dest = dp;
-            }
-            ZoneLines.Add(new ZoneLineRecord(t.Id, ex.InstanceId, ex.Position.X, ex.Position.Y, ex.Position.Z,
-                ex.DestTerritoryId, ex.DestInstanceId, dest?.X, dest?.Y, dest?.Z, ex.ExitType));
+            var line = MakeZoneLine(t, ex, allById);
+            ZoneLines.Add(line);
             exits.Add(new
             {
                 instanceId = ex.InstanceId,
@@ -263,7 +585,7 @@ internal sealed class ZoneExporter
                 destTerritoryId = ex.DestTerritoryId,
                 destInstanceId = ex.DestInstanceId,
                 returnInstanceId = ex.ReturnInstanceId,
-                destPosition = dest is { } d ? R(d) : null,
+                destPosition = line.DestX is { } dx ? new[] { MathF.Round(dx, 3), MathF.Round(line.DestY ?? 0, 3), MathF.Round(line.DestZ ?? 0, 3) } : null,
                 layer = ex.Layer,
             });
         }
@@ -282,8 +604,9 @@ internal sealed class ZoneExporter
             placeNameRegion = new { id = t.PlaceNameRegionId, name = t.PlaceNameRegion },
             map = new { id = t.MapId, key = t.MapKey, sizeFactor = t.SizeFactor, offsetX = t.OffsetX, offsetY = t.OffsetY },
             coordinates = "FFXIV world yalms, Y up. 1 yalm = 1 Minecraft block.",
-            terrain = new { present = summary.HasTerrain, plates = terrain?.Plates ?? 0, plateSize = terrain?.PlateSize ?? 0 },
-            collision = new { terrainChunks = terrainCollision.Count > 0, placedMeshes = structureBoxes.Count },
+            terrain = new { present = summary.HasTerrain, plates = terrain?.PlatesLoaded ?? 0, plateSize = terrain?.PlateSize ?? 0 },
+            collision = new { terrainChunks = chunks.Any(c => c.Path.Length > 0), placedMeshes = structureBoxes.Count },
+            gridBoundsSource = coreSource,
             layoutFiles = layouts.FilesRead,
             aetherytes = layouts.Aetherytes.Select(a => new { instanceId = a.InstanceId, baseId = a.BaseId, position = R(a.Position) }),
             zoneLines = exits,
@@ -296,6 +619,37 @@ internal sealed class ZoneExporter
         HeightmapCodec.WriteJson(Path.Combine(dir, "meta.json"), meta);
         summary.Warnings = warnings;
         return summary;
+    }
+
+    /// <summary>
+    /// Union of rectangles, dropping those whose centre is far from the median centre
+    /// (more than max(1024, 8 * median absolute deviation + 256) yalms away on either axis).
+    /// </summary>
+    internal static Rect2 RobustUnion(List<Rect2> rects, out int dropped)
+    {
+        dropped = 0;
+        Rect2 all = default;
+        foreach (var r in rects) all.Include(r);
+        if (rects.Count < 3) return all;
+        var mx = Median(rects.Select(r => r.CenterX).ToList());
+        var mz = Median(rects.Select(r => r.CenterZ).ToList());
+        var dx = Median(rects.Select(r => MathF.Abs(r.CenterX - mx)).ToList());
+        var dz = Median(rects.Select(r => MathF.Abs(r.CenterZ - mz)).ToList());
+        var rx = MathF.Max(1024f, 8f * dx + 256f);
+        var rz = MathF.Max(1024f, 8f * dz + 256f);
+        Rect2 filtered = default;
+        foreach (var r in rects)
+        {
+            if (MathF.Abs(r.CenterX - mx) <= rx && MathF.Abs(r.CenterZ - mz) <= rz) filtered.Include(r);
+            else dropped++;
+        }
+        return filtered.Valid ? filtered : all;
+    }
+
+    private static float Median(List<float> v)
+    {
+        v.Sort();
+        return v.Count == 0 ? 0 : v[v.Count / 2];
     }
 
     private static string MatKey(Matrix4x4 m) => string.Join(",", new[]

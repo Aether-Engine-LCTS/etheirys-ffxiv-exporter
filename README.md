@@ -87,6 +87,8 @@ dotnet run --project src/EtheirysExporter -c Release -- --sqpack "$HOME/Library/
 --layers       Walkable surface layers stored per cell, highest first (default 2)
 --max-cells    Safety cap on grid cells per zone (default 16000000)
 --list         Only list the territories that would be exported
+--skip-existing, --resume
+               Keep zones already exported (zones/<id>_<name>/meta.json exists) and only export the rest
 --help, -h     Show help
 ~~~
 
@@ -143,3 +145,21 @@ The tests use synthetic .pcb, .tera and .mdl files, so they do not need the game
   terrain, collision winding is used instead, which may be less reliable.
 - Placed collision is only included when a layout object references a .pcb file.
 - Seasonal festival layers are skipped.
+
+## Memory and progress
+
+Each zone prints a line when it starts (`[i/N] id name (Place) ...`) and, when it finishes,
+its status, grid size, elapsed seconds and the process memory (working set, MB).
+
+Geometry is streamed: each terrain plate, `tr*.pcb` chunk and placed collision mesh is
+rasterized into the grid and then dropped, and per-zone caches are cleared between zones.
+The grid itself uses flat arrays (highest hit per cell inline, lower hits in a compact pool)
+instead of one `List` per cell.
+
+Grid bounds are anchored to the walkable core (terrain plates, otherwise `list.pcb` chunk
+bounds). Placed geometry further than 256 yalms outside that core (skyboxes, distant
+background) no longer expands the grid, and far-away outlier plates/chunks are ignored.
+A grid larger than 4096x4096 or `--max-cells` (default 16000000) is skipped with a warning.
+
+If a run is interrupted, re-run the same command with `--skip-existing` (or `--resume`) to
+keep finished zones and continue with the rest.

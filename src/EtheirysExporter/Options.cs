@@ -10,6 +10,7 @@ internal sealed class Options
     public int Layers { get; set; } = 2;
     public int MaxCells { get; set; } = 16_000_000;
     public bool ListOnly { get; set; }
+    public bool SkipExisting { get; set; }
     public bool Help { get; set; }
 
     public static Options Parse(string[] args)
@@ -43,6 +44,7 @@ internal sealed class Options
                 case "--layers": o.Layers = int.Parse(Next(a)); break;
                 case "--max-cells": o.MaxCells = int.Parse(Next(a)); break;
                 case "--list": o.ListOnly = true; break;
+                case "--skip-existing": case "--resume": o.SkipExisting = true; break;
                 case "--help": case "-h": case "/?": o.Help = true; break;
                 default: throw new ArgumentException($"unknown argument '{a}'");
             }
@@ -55,7 +57,7 @@ internal sealed class Options
 
         Usage:
           etheirys-ffxiv-exporter [--sqpack <path>] [--out <dir>] [--zones <id1,id2>] [--mode overworld|all]
-                                  [--filter <text>] [--layers <n>] [--list]
+                                  [--filter <text>] [--layers <n>] [--list] [--skip-existing]
 
           --sqpack, -s   Path to the game's sqpack folder (or the game folder / install folder above it).
                          If omitted, common Windows and macOS install locations are auto-detected.
@@ -68,6 +70,8 @@ internal sealed class Options
           --layers       Walkable surface layers stored per cell, highest first (default 2)
           --max-cells    Safety cap on grid cells per zone (default 16000000)
           --list         Only list the territories that would be exported
+          --skip-existing, --resume
+                         Keep zones already exported (zones/<id>_<name>/meta.json exists) and only export the rest
           --help, -h     Show this help
 
         The exporter only reads the game files; it never writes to the sqpack folder.

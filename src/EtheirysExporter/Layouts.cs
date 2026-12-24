@@ -38,6 +38,9 @@ internal sealed class LayoutReader
 
     public LayoutReader(GameData data) => _data = data;
 
+    /// <summary>Drops cached shared-group contents (called between zones).</summary>
+    public void ClearCaches() => _sgbCache.Clear();
+
     public static readonly string[] LayoutFiles = { "bg.lgb", "planmap.lgb", "planevent.lgb", "planlive.lgb", "planner.lgb" };
 
     public LayoutContents ReadZone(string basePath)

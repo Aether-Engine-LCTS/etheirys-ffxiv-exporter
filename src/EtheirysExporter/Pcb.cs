@@ -7,8 +7,21 @@ internal readonly record struct Bounds3(Vector3 Min, Vector3 Max);
 
 internal sealed record PcbListEntry(uint MeshId, Bounds3 Bounds)
 {
-    /// <summary>Terrain collision chunks are stored as tr{mesh_id}.pcb next to list.pcb.</summary>
-    public string FileName => $"tr{MeshId}.pcb";
+    /// <summary>
+    /// Terrain collision chunks are stored next to list.pcb. The game zero-pads the id to four digits
+    /// (tr0915.pcb); the unpadded name (tr915.pcb) is kept as a fallback.
+    /// </summary>
+    public string FileName => $"tr{MeshId:D4}.pcb";
+
+    public IEnumerable<string> FileNameCandidates
+    {
+        get
+        {
+            yield return $"tr{MeshId:D4}.pcb";
+            var plain = $"tr{MeshId}.pcb";
+            if (plain != FileName) yield return plain;
+        }
+    }
 }
 
 internal sealed class PcbList
@@ -49,6 +62,14 @@ internal static class PcbReader
             pos += 32;
         }
         return list;
+    }
+
+    /// <summary>Reads only the root node AABB of a mesh .pcb (cheap bounds pass, no triangle decode).</summary>
+    public static Bounds3 ReadMeshBounds(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 16 + NodeHeaderSize) throw new InvalidDataException("pcb too small");
+        if (BinaryPrimitives.ReadUInt32LittleEndian(data) != 0) throw new InvalidDataException("pcb is a list, not a mesh");
+        return ReadBounds(data[(16 + 0x10)..]);
     }
 
     /// <summary>Reads all triangles of a mesh .pcb in the mesh's own (usually local or world) space.</summary>

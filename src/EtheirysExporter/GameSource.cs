@@ -59,13 +59,50 @@ internal sealed class TerrainResult
     public Bounds3? Bounds { get; set; }
 }
 
+internal readonly record struct TerrainPlate(int Index, float CenterX, float CenterZ);
+
+/// <summary>Plate table of bgplate/terrain.tera; plate models are loaded one at a time on demand.</summary>
+internal sealed class TerrainIndex
+{
+    public string BasePath { get; init; } = "";
+    public float PlateSize { get; init; }
+    public int PlateCount => Plates.Count;
+    public List<TerrainPlate> Plates { get; } = new();
+    public Bounds3? Bounds { get; set; }
+    /// <summary>Number of plate models successfully read during the last ForEachPlate pass.</summary>
+    public int PlatesLoaded { get; set; }
+
+    public string PlatePath(int i) => $"{BasePath}bgplate/{i:D4}.mdl";
+
+    /// <summary>Loads each plate model, invokes the callback with its triangles and placement shift, then drops it.</summary>
+    public void ForEachPlate(IGameSource src, List<string> warnings, Action<List<Tri>, List<Tri>, System.Numerics.Matrix4x4> action, bool includeWarnings)
+    {
+        var loaded = 0;
+        foreach (var p in Plates)
+        {
+            var mdlPath = PlatePath(p.Index);
+            var local = new List<string>();
+            try
+            {
+                var tris = src.ReadTerrainPlate(mdlPath, local, out var water);
+                if (includeWarnings) warnings.AddRange(local);
+                if (tris is null) { if (includeWarnings) warnings.Add($"{mdlPath}: missing plate model"); continue; }
+                action(tris, water, System.Numerics.Matrix4x4.CreateTranslation(p.CenterX, 0, p.CenterZ));
+                loaded++;
+            }
+            catch (Exception ex)
+            {
+                if (includeWarnings) warnings.Add($"{mdlPath}: {ex.Message}");
+            }
+        }
+        PlatesLoaded = loaded;
+    }
+}
+
 internal static class TerrainLoader
 {
-    /// <summary>
-    /// Loads bgplate/terrain.tera and each plate model bgplate/NNNN.mdl, translating every plate
-    /// to PlateSize * (x + 0.5, 0, z + 0.5) (plate vertices are stored relative to the plate centre).
-    /// </summary>
-    public static TerrainResult? Load(IGameSource src, string basePath, List<string> warnings)
+    /// <summary>Reads bgplate/terrain.tera and computes plate positions and bounds without loading plate models.</summary>
+    public static TerrainIndex? ReadIndex(IGameSource src, string basePath, List<string> warnings)
     {
         var teraPath = basePath + "bgplate/terrain.tera";
         var bytes = src.ReadBytes(teraPath);
@@ -77,7 +114,7 @@ internal static class TerrainLoader
         if (plateSize == 0 || plateSize > 100000) { warnings.Add($"{teraPath}: odd plate size {plateSize}"); return null; }
         if (0x34 + plateCount * 4 > bytes.Length) { warnings.Add($"{teraPath}: truncated plate table"); return null; }
 
-        var result = new TerrainResult { PlateSize = plateSize };
+        var result = new TerrainIndex { BasePath = basePath, PlateSize = plateSize };
         float minX = float.PositiveInfinity, minZ = float.PositiveInfinity, maxX = float.NegativeInfinity, maxZ = float.NegativeInfinity;
         for (var i = 0; i < plateCount; i++)
         {
@@ -89,24 +126,28 @@ internal static class TerrainLoader
             maxX = MathF.Max(maxX, tx + plateSize / 2f);
             minZ = MathF.Min(minZ, tz - plateSize / 2f);
             maxZ = MathF.Max(maxZ, tz + plateSize / 2f);
-
-            var mdlPath = $"{basePath}bgplate/{i:D4}.mdl";
-            try
-            {
-                var tris = src.ReadTerrainPlate(mdlPath, warnings, out var water);
-                if (tris is null) { warnings.Add($"{mdlPath}: missing plate model"); continue; }
-                var shift = System.Numerics.Matrix4x4.CreateTranslation(tx, 0, tz);
-                result.Triangles.AddRange(tris.Select(t => t.Transform(shift, SurfaceKind.Terrain)));
-                result.Water.AddRange(water.Select(t => t.Transform(shift, SurfaceKind.Water)));
-                result.Plates++;
-            }
-            catch (Exception ex)
-            {
-                warnings.Add($"{mdlPath}: {ex.Message}");
-            }
+            result.Plates.Add(new TerrainPlate(i, tx, tz));
         }
         if (plateCount > 0)
             result.Bounds = new Bounds3(new System.Numerics.Vector3(minX, 0, minZ), new System.Numerics.Vector3(maxX, 0, maxZ));
+        return result;
+    }
+
+    /// <summary>
+    /// Loads bgplate/terrain.tera and each plate model bgplate/NNNN.mdl, translating every plate
+    /// to PlateSize * (x + 0.5, 0, z + 0.5) (plate vertices are stored relative to the plate centre).
+    /// </summary>
+    public static TerrainResult? Load(IGameSource src, string basePath, List<string> warnings)
+    {
+        var index = ReadIndex(src, basePath, warnings);
+        if (index is null) return null;
+        var result = new TerrainResult { PlateSize = index.PlateSize, Bounds = index.Bounds };
+        index.ForEachPlate(src, warnings, (tris, water, shift) =>
+        {
+            result.Triangles.AddRange(tris.Select(t => t.Transform(shift, SurfaceKind.Terrain)));
+            result.Water.AddRange(water.Select(t => t.Transform(shift, SurfaceKind.Water)));
+        }, includeWarnings: true);
+        result.Plates = index.PlatesLoaded;
         return result;
     }
 }
