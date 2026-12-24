@@ -89,6 +89,8 @@ dotnet run --project src/EtheirysExporter -c Release -- --sqpack "$HOME/Library/
 --list         Only list the territories that would be exported
 --skip-existing, --resume
                Keep zones already exported (zones/<id>_<name>/meta.json exists) and only export the rest
+--verbose, -v  Print a flushed [trace] line (with working-set and GC heap MB) before every file read and
+               major step, so a RAM spike can be pinned to the exact terrain.tera / list.pcb / .lgb / .sgb
 --help, -h     Show help
 ~~~
 

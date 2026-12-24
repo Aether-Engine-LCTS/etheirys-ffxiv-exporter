@@ -12,6 +12,7 @@ internal sealed class Options
     public bool ListOnly { get; set; }
     public bool SkipExisting { get; set; }
     public bool Help { get; set; }
+    public bool Verbose { get; set; }
 
     public static Options Parse(string[] args)
     {
@@ -45,6 +46,9 @@ internal sealed class Options
                 case "--max-cells": o.MaxCells = int.Parse(Next(a)); break;
                 case "--list": o.ListOnly = true; break;
                 case "--skip-existing": case "--resume": o.SkipExisting = true; break;
+                case "--verbose": case "-v": o.Verbose = true; break;
+                case "--territories": o.Zones = Next(a).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Select(s => uint.TryParse(s, out var v) ? v : throw new ArgumentException($"bad territory id '{s}'")).ToList(); break;
                 case "--help": case "-h": case "/?": o.Help = true; break;
                 default: throw new ArgumentException($"unknown argument '{a}'");
             }
@@ -63,6 +67,7 @@ internal sealed class Options
                          If omitted, common Windows and macOS install locations are auto-detected.
           --out, -o      Output folder (default: ./etheirys-export)
           --zones, -z    Comma-separated TerritoryType ids to export (overrides --mode)
+          --territories  Same as --zones (e.g. --territories 130 for Ul'dah - Steps of Nald only)
           --mode         overworld (default): field zones, cities/towns, housing districts, Gold Saucer
                          all: every territory with background data (duties, inn rooms, ...)
           --all-territories  same as --mode all
@@ -72,6 +77,8 @@ internal sealed class Options
           --list         Only list the territories that would be exported
           --skip-existing, --resume
                          Keep zones already exported (zones/<id>_<name>/meta.json exists) and only export the rest
+          --verbose, -v  Print a flushed [trace] line (with working-set and GC heap MB) before every file read and
+                         major step, so a RAM spike can be pinned to the exact terrain.tera / list.pcb / .lgb / .sgb
           --help, -h     Show this help
 
         The exporter only reads the game files; it never writes to the sqpack folder.

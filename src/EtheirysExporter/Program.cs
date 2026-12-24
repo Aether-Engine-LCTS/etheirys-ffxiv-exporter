@@ -81,10 +81,26 @@ internal static class Program
 
             Directory.CreateDirectory(outRoot);
             var source = new LuminaGameSource(data);
-            var exporter = new ZoneExporter(source, new LayoutReader(data), opt)
+            var layoutReader = new LayoutReader(data);
+            var exporter = new ZoneExporter(source, layoutReader, opt)
             {
                 Progress = stage => { Console.WriteLine(); Console.WriteLine("      " + stage); Console.Out.Flush(); },
             };
+            if (opt.Verbose)
+            {
+                Action<string> trace = msg =>
+                {
+                    long ws;
+                    using (var proc = System.Diagnostics.Process.GetCurrentProcess()) { proc.Refresh(); ws = proc.WorkingSet64 / 1048576; }
+                    var gc = GC.GetTotalMemory(false) / 1048576;
+                    Console.WriteLine();
+                    Console.WriteLine($"      [trace] {msg} ws={ws}MB gc={gc}MB");
+                    Console.Out.Flush();
+                };
+                exporter.Trace = trace;
+                layoutReader.Trace = trace;
+                Console.WriteLine("Verbose trace enabled.");
+            }
             var allById = all.ToDictionary(t => t.Id);
             var summaries = new List<ZoneSummary>();
 

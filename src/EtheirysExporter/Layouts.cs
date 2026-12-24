@@ -52,6 +52,16 @@ internal sealed class LayoutReader : ILayoutSource
     private readonly Func<string, LayerCommon.Layer[]?> _readLgb;
     private readonly Func<string, LayerGroup[]?> _readSgb;
     private readonly Dictionary<string, List<CollisionPlacement>> _sgbCache = new(StringComparer.OrdinalIgnoreCase);
+    private long _sgbCachePlacements;
+    private bool _sgbCacheBudgetWarned;
+
+    /// <summary>Once the cached shared-group lists together hold more placements than this, further .sgb lists are not kept.</summary>
+    public const int MaxCachedSgbPlacements = 500_000;
+
+    /// <summary>Optional verbose trace sink (set when --verbose is given). Called before/after each layout file read.</summary>
+    public Action<string>? Trace { get; set; }
+
+    private void T(string msg) => Trace?.Invoke(msg);
 
     public LayoutReader(GameData data)
     {
@@ -67,7 +77,7 @@ internal sealed class LayoutReader : ILayoutSource
     }
 
     /// <summary>Drops cached shared-group contents (called between zones).</summary>
-    public void ClearCaches() => _sgbCache.Clear();
+    public void ClearCaches() { _sgbCache.Clear(); _sgbCachePlacements = 0; _sgbCacheBudgetWarned = false; }
 
     public static readonly string[] LayoutFiles = { "bg.lgb", "planmap.lgb", "planevent.lgb", "planlive.lgb", "planner.lgb" };
 
@@ -78,6 +88,7 @@ internal sealed class LayoutReader : ILayoutSource
         {
             var path = basePath + "level/" + lf;
             LayerCommon.Layer[]? layers = null;
+            T($"reading {path} (sgb cache={_sgbCache.Count}/{_sgbCachePlacements} placements)");
             try
             {
                 layers = _readLgb(path);
@@ -86,10 +97,16 @@ internal sealed class LayoutReader : ILayoutSource
             {
                 result.Warnings.Add($"{path}: {ex.Message}");
             }
-            if (layers is null) continue;
+            if (layers is null) { T($"{path}: not present or unreadable"); continue; }
+            T($"parsed {path}: {layers.Length} layers");
             result.FilesRead.Add(path);
             foreach (var layer in layers)
+            {
+                var n = layer.InstanceObjects?.Length ?? 0;
+                if (n > 100) T($"layer {lf}/{layer.Name}: {n} instances (collisions so far {result.Collisions.Count})");
                 WalkLayer(layer, Matrix4x4.Identity, lf, result, 0);
+            }
+            T($"walked {path}: {result.Collisions.Count} collision placements so far");
         }
         return result;
     }
@@ -125,7 +142,8 @@ internal sealed class LayoutReader : ILayoutSource
                 {
                     if (depth >= MaxSharedGroupDepth || string.IsNullOrEmpty(sg.AssetPath)) break;
                     if (result.Collisions.Count >= MaxCollisionPlacements) { CapWarn(result); break; }
-                    foreach (var c in LoadSgb(Normalize(sg.AssetPath), result, depth + 1))
+                    var expanded = LoadSgb(Normalize(sg.AssetPath), result, depth + 1);
+                    foreach (var c in expanded)
                     {
                         if (result.Collisions.Count >= MaxCollisionPlacements) { CapWarn(result); break; }
                         result.Collisions.Add(c with { Transform = c.Transform * world, Source = source });
@@ -170,6 +188,7 @@ internal sealed class LayoutReader : ILayoutSource
         _sgbCache[path] = list; // prevent recursion loops
         try
         {
+            T($"reading sgb[d={depth}] {path} (cache={_sgbCache.Count}/{_sgbCachePlacements} placements, collisions={result.Collisions.Count})");
             var groups = _readSgb(path);
             if (groups is null) return list;
             var inner = new LayoutContents();
@@ -178,11 +197,28 @@ internal sealed class LayoutReader : ILayoutSource
                     WalkLayer(layer, Matrix4x4.Identity, "sgb", inner, depth);
             list.AddRange(inner.Collisions);
             foreach (var w in inner.Warnings) result.Warnings.Add(w);
+            if (Trace != null || list.Count > 50)
+                T($"parsed sgb[d={depth}] {path}: {groups.Length} groups, {list.Count} collision placements");
         }
         catch (Exception ex)
         {
             result.Warnings.Add($"{path}: {ex.Message}");
+            T($"failed sgb[d={depth}] {path}: {ex.Message}");
         }
+        if (_sgbCachePlacements + list.Count > MaxCachedSgbPlacements)
+        {
+            // Keep the cache from holding tens of millions of placements across many shared groups:
+            // drop this list from the cache (it is still returned to the caller) so it can be collected.
+            _sgbCache.Remove(path);
+            if (!_sgbCacheBudgetWarned)
+            {
+                _sgbCacheBudgetWarned = true;
+                var w = $"shared-group cache passed {MaxCachedSgbPlacements} placements; further .sgb results are not cached";
+                result.Warnings.Add(w);
+                T(w);
+            }
+        }
+        else _sgbCachePlacements += list.Count;
         return list;
     }
 

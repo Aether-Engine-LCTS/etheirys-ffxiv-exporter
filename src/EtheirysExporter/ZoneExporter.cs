@@ -96,6 +96,18 @@ internal sealed class ZoneExporter
     /// <summary>Receives short stage progress lines while a zone is exported (null = silent).</summary>
     public Action<string>? Progress { get; set; }
 
+    /// <summary>Optional verbose trace sink (--verbose): called before each potentially allocating step.</summary>
+    public Action<string>? Trace { get; set; }
+
+    private void T(string msg) => Trace?.Invoke(msg);
+
+    private static long WsMb()
+    {
+        using var p = System.Diagnostics.Process.GetCurrentProcess();
+        p.Refresh();
+        return p.WorkingSet64 / 1048576;
+    }
+
     public ZoneExporter(IGameSource src, ILayoutSource? layouts, Options opt)
     {
         _src = src;
@@ -318,12 +330,15 @@ internal sealed class ZoneExporter
 
         // 1. Terrain plate index (bounds only; plate models are streamed later)
         TerrainIndex? terrain = null;
+        T($"reading terrain.tera ({t.BasePath}bgplate/terrain.tera)");
         try { terrain = TerrainLoader.ReadIndex(_src, t.BasePath, warnings); }
         catch (Exception ex) { warnings.Add($"terrain: {ex.Message}"); }
         if (terrain is null) warnings.Add("no bgplate/terrain.tera (normal for cities; collision supplies the surfaces)");
 
         // 2. Terrain collision chunks (tr*.pcb) via collision/list.pcb
+        T($"terrain.tera: {(terrain is null ? "none" : terrain.PlateCount + " plates")}; reading collision/list.pcb");
         var chunks = ReadTerrainChunks(t, out var listBounds, warnings);
+        T($"list.pcb: {chunks.Count} chunks; reading layouts");
 
         // 3. Placed object collision from layouts: resolve paths once, compute world AABBs cheaply.
         var layouts = ReadLayouts(t);
@@ -334,8 +349,12 @@ internal sealed class ZoneExporter
         var placements = new List<(CollisionPlacement Placement, IGrouping<string, CollisionPlacement> Group, string? Path, Rect2 Bounds)>();
         var missingPaths = new SortedSet<string>(StringComparer.Ordinal);
         var missingCollision = 0;
+        T($"grouping/bounds pass over {layouts.Collisions.Count} collision placements");
+        var grouped = 0;
         foreach (var group in layouts.Collisions.GroupBy(c => c.Path + "|" + MatKey(c.Transform)))
         {
+            grouped++;
+            if (Trace != null && grouped % 2000 == 0) T($"bounds pass: {grouped} placement groups, {_boundsCache.Count} cached .pcb bounds");
             var placement = group.First();
             var path = ResolvePlacedPath(placement.Path, t.BasePath);
             var bounds = new Rect2();
@@ -358,6 +377,7 @@ internal sealed class ZoneExporter
             }
             placements.Add((placement, group, path, bounds));
         }
+        T($"bounds pass done: {placements.Count} placement groups, {_boundsCache.Count} cached .pcb bounds; computing grid bounds");
         if (missingCollision > 0)
             warnings.Add($"{missingCollision} placed collision file(s) could not be read: " + string.Join(", ", missingPaths.Take(6)) + (missingPaths.Count > 6 ? ", ..." : ""));
 
@@ -467,6 +487,7 @@ internal sealed class ZoneExporter
             }
             else
             {
+                T($"allocating grid {width}x{depth} x {_opt.Layers} layers");
                 grid = new HeightGrid(minX, minZ, width, depth, _opt.Layers);
 
                 // Pass A: calibrate winding (terrain plates face up), streaming and discarding each mesh.
@@ -505,6 +526,7 @@ internal sealed class ZoneExporter
                 // Pass B: rasterize, streaming each plate / chunk / placed mesh and discarding it right away.
                 if (terrain != null)
                 {
+                    T($"rasterizing {terrain.PlateCount} terrain plates");
                     var plateWarnings = new List<string>();
                     terrain.ForEachPlate(_src, plateWarnings, (tris, water, shift) =>
                     {
@@ -512,8 +534,16 @@ internal sealed class ZoneExporter
                         grid.Rasterize(water, shift, SurfaceKind.Water);
                     }, includeWarnings: false);
                 }
+                var ci = 0;
+                var lastWs = WsMb();
                 foreach (var c in chunks)
                 {
+                    ci++;
+                    if (Trace != null && (ci % 100 == 1 || WsMb() - lastWs > 200))
+                    {
+                        lastWs = WsMb();
+                        T($"terrain chunk {ci}/{chunks.Count}: {c.Path}, {grid.PooledHits} pooled lower hits");
+                    }
                     var mesh = LoadChunk(c, warnings);
                     if (mesh is null) continue;
                     grid.Rasterize(mesh);
@@ -521,9 +551,16 @@ internal sealed class ZoneExporter
                 Stage($"terrain rasterized, {grid.PooledHits} pooled lower hits");
                 var done = 0;
                 var step = Math.Max(1, placements.Count / 10);
+                lastWs = WsMb();
+                T($"rasterizing {placements.Count} placed meshes");
                 foreach (var p in placements)
                 {
                     done++;
+                    if (Trace != null && (done % 100 == 1 || WsMb() - lastWs > 200))
+                    {
+                        lastWs = WsMb();
+                        T($"placed mesh {done}/{placements.Count}: {p.Path}, {grid.PooledHits} pooled lower hits, pcb cache {_pcbCache.Count} meshes/{_pcbCacheTriangles} tris");
+                    }
                     if (done % step == 0 && placements.Count >= 2000)
                         Stage($"placed meshes {done}/{placements.Count}, {grid.PooledHits} pooled lower hits");
                     var placement = p.Placement;
@@ -551,6 +588,7 @@ internal sealed class ZoneExporter
                     });
                 }
                 Stage($"placed meshes rasterized, {grid.PooledHits} pooled lower hits; resolving layers");
+                T("resolving layers");
                 grid.Resolve();
                 Stage("layers resolved");
                 grid.RelabelTerrainCollision();
@@ -565,6 +603,7 @@ internal sealed class ZoneExporter
         summary.HasCollision = chunks.Any(c => c.Path.Length > 0) || structureBoxes.Count > 0;
 
         // 5. Write heightmaps
+        T($"writing files to {dir}");
         object? heightmapHeader = null;
         if (grid != null)
         {
