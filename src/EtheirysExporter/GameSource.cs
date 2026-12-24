@@ -10,6 +10,33 @@ internal interface IGameSource
     bool Exists(string path);
     byte[]? ReadBytes(string path);
     List<Tri>? ReadTerrainPlate(string path, List<string> warnings, out List<Tri> water);
+
+    /// <summary>Reads a placed visual .mdl render mesh with material classification and optional light-LOD selection.</summary>
+    MdlGeometry? ReadModel(string path, SurfaceKind kind, bool preferLightLod, List<string> warnings)
+    {
+        var bytes = ReadBytes(path);
+        if (bytes is null) return null;
+        var geo = MdlReader.ReadFromBytes(bytes, kind, assetPath: path, preferLightLod: preferLightLod);
+        foreach (var w in geo.Warnings) warnings.Add($"{path}: {w}");
+        return geo;
+    }
+
+    /// <summary>Reads the local bounding box of a placed .mdl without decoding its vertex buffers when possible.</summary>
+    Bounds3? ReadModelBounds(string path, List<string> warnings)
+    {
+        var bytes = ReadBytes(path);
+        if (bytes is null) return null;
+        try
+        {
+            var mdl = MdlReader.LoadMdlFile(bytes);
+            return MdlReader.ReadBounds(mdl);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            warnings.Add($"{path}: {ex.Message}");
+            return null;
+        }
+    }
 }
 
 internal sealed class LuminaGameSource : IGameSource
@@ -43,10 +70,43 @@ internal sealed class LuminaGameSource : IGameSource
         if (!Exists(path)) return null;
         var mdl = _data.GetFile<MdlFile>(path);
         if (mdl is null) return null;
-        var geo = MdlReader.Read(mdl, SurfaceKind.Terrain);
+        var geo = MdlReader.Read(mdl, SurfaceKind.Terrain, assetPath: path, preferLightLod: false, maxTriangles: int.MaxValue);
         warnings.AddRange(geo.Warnings.Select(w => $"{path}: {w}"));
         water = geo.WaterTriangles;
         return geo.Triangles;
+    }
+
+    public MdlGeometry? ReadModel(string path, SurfaceKind kind, bool preferLightLod, List<string> warnings)
+    {
+        if (!Exists(path)) return null;
+        try
+        {
+            var mdl = _data.GetFile<MdlFile>(path);
+            if (mdl is null) return null;
+            var geo = MdlReader.Read(mdl, kind, assetPath: path, preferLightLod: preferLightLod);
+            warnings.AddRange(geo.Warnings.Select(w => $"{path}: {w}"));
+            return geo;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            warnings.Add($"{path}: {ex.Message}");
+            return null;
+        }
+    }
+
+    public Bounds3? ReadModelBounds(string path, List<string> warnings)
+    {
+        if (!Exists(path)) return null;
+        try
+        {
+            var mdl = _data.GetFile<MdlFile>(path);
+            return mdl is null ? null : MdlReader.ReadBounds(mdl);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            warnings.Add($"{path}: {ex.Message}");
+            return null;
+        }
     }
 }
 
@@ -133,10 +193,6 @@ internal static class TerrainLoader
         return result;
     }
 
-    /// <summary>
-    /// Loads bgplate/terrain.tera and each plate model bgplate/NNNN.mdl, translating every plate
-    /// to PlateSize * (x + 0.5, 0, z + 0.5) (plate vertices are stored relative to the plate centre).
-    /// </summary>
     public static TerrainResult? Load(IGameSource src, string basePath, List<string> warnings)
     {
         var index = ReadIndex(src, basePath, warnings);

@@ -7,7 +7,8 @@ internal sealed class Options
     public List<uint>? Zones { get; set; }
     public bool AllTerritories { get; set; }
     public string? Filter { get; set; }
-    public int Layers { get; set; } = 2;
+    public int Layers { get; set; } = 8;
+    public bool IncludeVisuals { get; set; } = true;
     public int MaxCells { get; set; } = 25_000_000;
     public bool ListOnly { get; set; }
     public bool SkipExisting { get; set; }
@@ -44,6 +45,8 @@ internal sealed class Options
                 case "--filter": o.Filter = Next(a); break;
                 case "--layers": o.Layers = int.Parse(Next(a)); break;
                 case "--max-cells": o.MaxCells = int.Parse(Next(a)); break;
+                case "--include-visuals": o.IncludeVisuals = true; break;
+                case "--collision-only": o.IncludeVisuals = false; break;
                 case "--list": o.ListOnly = true; break;
                 case "--skip-existing": case "--resume": o.SkipExisting = true; break;
                 case "--verbose": case "-v": o.Verbose = true; break;
@@ -61,7 +64,7 @@ internal sealed class Options
 
         Usage:
           etheirys-ffxiv-exporter [--sqpack <path>] [--out <dir>] [--zones <id1,id2>] [--mode overworld|all]
-                                  [--filter <text>] [--layers <n>] [--list] [--skip-existing]
+                                  [--filter <text>] [--layers <n>] [--collision-only] [--list] [--skip-existing]
 
           --sqpack, -s   Path to the game's sqpack folder (or the game folder / install folder above it).
                          If omitted, common Windows and macOS install locations are auto-detected.
@@ -72,7 +75,9 @@ internal sealed class Options
                          all: every territory with background data (duties, inn rooms, ...)
           --all-territories  same as --mode all
           --filter       Only territories whose internal name, bg path or place name contains this text
-          --layers       Walkable surface layers stored per cell, highest first (default 2)
+          --layers       Walkable surface layers stored per cell, highest first (default 8)
+          --include-visuals  Rasterize placed .mdl render meshes and classify materials (default: on)
+          --collision-only   Skip placed .mdl visual meshes; rasterize terrain + .pcb collision only
           --max-cells    Safety cap on grid cells per zone (default 25000000)
           --list         Only list the territories that would be exported
           --skip-existing, --resume

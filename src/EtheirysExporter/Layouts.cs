@@ -7,6 +7,11 @@ namespace EtheirysExporter;
 
 internal sealed record CollisionPlacement(string Path, Matrix4x4 Transform, string Source, uint InstanceId);
 
+internal sealed record VisualPlacement(string ModelPath, string? CollisionPath, Matrix4x4 Transform, string Source, uint InstanceId);
+
+internal sealed record LightInfo(uint InstanceId, string Type, Vector3 Position, byte R, byte G, byte B,
+    float Intensity, float Range, float Attenuation, string SourceAsset, string Layer);
+
 internal sealed record ExitInfo(uint InstanceId, Vector3 Position, Vector3 Scale, int Shape, ushort DestTerritoryId,
     ushort ZoneId, uint DestInstanceId, uint ReturnInstanceId, int ExitType, string Layer);
 
@@ -17,6 +22,8 @@ internal sealed record PlacedPoint(uint InstanceId, Vector3 Position, uint BaseI
 internal sealed class LayoutContents
 {
     public List<CollisionPlacement> Collisions { get; } = new();
+    public List<VisualPlacement> Visuals { get; } = new();
+    public List<LightInfo> Lights { get; } = new();
     public List<ExitInfo> Exits { get; } = new();
     public List<PopInfo> Pops { get; } = new();
     public Dictionary<uint, Vector3> InstancePositions { get; } = new();
@@ -26,12 +33,6 @@ internal sealed class LayoutContents
     public List<string> Warnings { get; } = new();
 }
 
-/// <summary>
-/// Walks a zone's layout files (level/bg.lgb, planmap.lgb, planevent.lgb, planlive.lgb; planner.lgb is
-/// deliberately not read: it is not a standard LGB1 layout and made Lumina try to allocate ~82 GB)
-/// and nested shared groups (.sgb), collecting placed collision meshes with world transforms,
-/// zone-line ExitRanges, PopRanges, Aetherytes and EventNPC positions.
-/// </summary>
 /// <summary>Reads a zone's layouts (implemented by <see cref="LayoutReader"/>; tests can substitute a fake).</summary>
 internal interface ILayoutSource
 {
@@ -39,20 +40,37 @@ internal interface ILayoutSource
     void ClearCaches();
 }
 
+/// <summary>
+/// Walks a zone's layout files (level/bg.lgb, planmap.lgb, planevent.lgb, planlive.lgb; planner.lgb is
+/// deliberately not read: it is not a standard LGB1 layout and made Lumina try to allocate ~82 GB)
+/// and nested shared groups (.sgb), collecting placed collision meshes, visual .mdl meshes,
+/// light sources, zone-line ExitRanges, PopRanges, Aetherytes and EventNPC positions.
+/// </summary>
 internal sealed class LayoutReader : ILayoutSource
 {
     /// <summary>Deepest nested shared-group level expanded (the zone layouts themselves are depth 0).</summary>
     public const int MaxSharedGroupDepth = 8;
 
-    /// <summary>
-    /// Safety cap on collision placements collected for one zone or one shared group. Normal cities have far
-    /// fewer; the cap only stops runaway growth if shared groups reference each other in a multiplying DAG.
-    /// </summary>
+    /// <summary>Safety cap on collision placements collected for one zone.</summary>
     public const int MaxCollisionPlacements = 2_000_000;
+
+    /// <summary>Safety cap on visual .mdl placements collected for one zone.</summary>
+    public const int MaxVisualPlacements = 2_000_000;
+
+    /// <summary>Safety cap on light sources collected for one zone.</summary>
+    public const int MaxLights = 200_000;
+
+    private sealed class SgbExpansion
+    {
+        public List<CollisionPlacement> Collisions { get; } = new();
+        public List<VisualPlacement> Visuals { get; } = new();
+        public List<LightInfo> Lights { get; } = new();
+        public int TotalItems => Collisions.Count + Visuals.Count + Lights.Count;
+    }
 
     private readonly Func<string, LayerCommon.Layer[]?> _readLgb;
     private readonly Func<string, LayerGroup[]?> _readSgb;
-    private readonly Dictionary<string, List<CollisionPlacement>> _sgbCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SgbExpansion> _sgbCache = new(StringComparer.OrdinalIgnoreCase);
     private long _sgbCachePlacements;
     private bool _sgbCacheBudgetWarned;
 
@@ -122,10 +140,10 @@ internal sealed class LayoutReader : ILayoutSource
             foreach (var layer in layers)
             {
                 var n = layer.InstanceObjects?.Length ?? 0;
-                if (n > 100) T($"layer {lf}/{layer.Name}: {n} instances (collisions so far {result.Collisions.Count})");
+                if (n > 100) T($"layer {lf}/{layer.Name}: {n} instances (collisions={result.Collisions.Count}, visuals={result.Visuals.Count}, lights={result.Lights.Count})");
                 WalkLayer(layer, Matrix4x4.Identity, lf, result, 0);
             }
-            T($"walked {path}: {result.Collisions.Count} collision placements so far");
+            T($"walked {path}: {result.Collisions.Count} collisions, {result.Visuals.Count} visuals, {result.Lights.Count} lights");
         }
         return result;
     }
@@ -147,25 +165,82 @@ internal sealed class LayoutReader : ILayoutSource
                 case LayerEntryType.BG when inst.Object is LayerCommon.BGInstanceObject bg:
                 {
                     var cp = bg.CollisionAssetPath;
+                    string? normCp = null;
                     if (!string.IsNullOrEmpty(cp) && bg.CollisionType != ModelCollisionType.None)
-                        result.Collisions.Add(new CollisionPlacement(Normalize(cp), world, source, inst.InstanceId));
+                    {
+                        normCp = Normalize(cp);
+                        if (result.Collisions.Count < MaxCollisionPlacements)
+                            result.Collisions.Add(new CollisionPlacement(normCp, world, source, inst.InstanceId));
+                        else CapWarn(result);
+                    }
+                    var mp = bg.AssetPath;
+                    if (!string.IsNullOrEmpty(mp))
+                    {
+                        if (result.Visuals.Count < MaxVisualPlacements)
+                            result.Visuals.Add(new VisualPlacement(Normalize(mp), normCp, world, source, inst.InstanceId));
+                        else VisualCapWarn(result);
+                    }
                     break;
                 }
                 case LayerEntryType.CollisionBox when inst.Object is LayerCommon.CollisionBoxInstanceObject cb:
                 {
                     if (!string.IsNullOrEmpty(cb.CollisionAssetPath))
-                        result.Collisions.Add(new CollisionPlacement(Normalize(cb.CollisionAssetPath), world, source, inst.InstanceId));
+                    {
+                        if (result.Collisions.Count < MaxCollisionPlacements)
+                            result.Collisions.Add(new CollisionPlacement(Normalize(cb.CollisionAssetPath), world, source, inst.InstanceId));
+                        else CapWarn(result);
+                    }
+                    break;
+                }
+                case LayerEntryType.LayLight when inst.Object is LayerCommon.LightInstanceObject light:
+                {
+                    if (light.LightType == LightType.None) break;
+                    if (result.Lights.Count >= MaxLights) break;
+                    var maxScale = MaxScale(world);
+                    var range = light.RangeRate > 0f ? maxScale * light.RangeRate : maxScale;
+                    var c = light.DiffuseColorHDRI;
+                    result.Lights.Add(new LightInfo(
+                        inst.InstanceId,
+                        light.LightType.ToString().ToLowerInvariant(),
+                        pos,
+                        c.Red, c.Green, c.Blue,
+                        c.Intensity,
+                        range,
+                        light.Attenuation,
+                        source,
+                        layerName));
                     break;
                 }
                 case LayerEntryType.SharedGroup when inst.Object is LayerCommon.SharedGroupInstanceObject sg:
                 {
                     if (depth >= MaxSharedGroupDepth || string.IsNullOrEmpty(sg.AssetPath)) break;
-                    if (result.Collisions.Count >= MaxCollisionPlacements) { CapWarn(result); break; }
-                    var expanded = LoadSgb(Normalize(sg.AssetPath), result, depth + 1);
-                    foreach (var c in expanded)
+                    if (result.Collisions.Count >= MaxCollisionPlacements && result.Visuals.Count >= MaxVisualPlacements)
+                    {
+                        CapWarn(result);
+                        break;
+                    }
+                    var sgbPath = Normalize(sg.AssetPath);
+                    var expanded = LoadSgb(sgbPath, result, depth + 1);
+                    foreach (var c in expanded.Collisions)
                     {
                         if (result.Collisions.Count >= MaxCollisionPlacements) { CapWarn(result); break; }
                         result.Collisions.Add(c with { Transform = c.Transform * world, Source = source });
+                    }
+                    foreach (var v in expanded.Visuals)
+                    {
+                        if (result.Visuals.Count >= MaxVisualPlacements) { VisualCapWarn(result); break; }
+                        result.Visuals.Add(v with { Transform = v.Transform * world, Source = source });
+                    }
+                    var parentScale = MaxScale(world);
+                    foreach (var l in expanded.Lights)
+                    {
+                        if (result.Lights.Count >= MaxLights) break;
+                        result.Lights.Add(l with
+                        {
+                            Position = Vector3.Transform(l.Position, world),
+                            Range = l.Range * parentScale,
+                            SourceAsset = l.SourceAsset == "sgb" ? sgbPath : l.SourceAsset,
+                        });
                     }
                     break;
                 }
@@ -193,41 +268,40 @@ internal sealed class LayoutReader : ILayoutSource
         if (!result.Warnings.Contains(w)) result.Warnings.Add(w);
     }
 
-    /// <summary>
-    /// Returns collision placements inside a shared group, relative to the group's origin.
-    /// <paramref name="depth"/> is the nesting level of this shared group (1 = referenced directly from a zone layout).
-    /// Cached per path for the current zone. If the same shared group is reached at different depths, the cached
-    /// expansion is the one from the depth where it was first loaded; the depth limit is only a safety net
-    /// against runaway nesting, so this does not affect normal layouts.
-    /// </summary>
-    private List<CollisionPlacement> LoadSgb(string path, LayoutContents result, int depth)
+    private void VisualCapWarn(LayoutContents result)
+    {
+        var w = $"layout visual placements reached the safety cap ({MaxVisualPlacements}); further visual placements were skipped";
+        if (!result.Warnings.Contains(w)) result.Warnings.Add(w);
+    }
+
+    private SgbExpansion LoadSgb(string path, LayoutContents result, int depth)
     {
         if (_sgbCache.TryGetValue(path, out var cached)) return cached;
-        var list = new List<CollisionPlacement>();
-        _sgbCache[path] = list; // prevent recursion loops
+        var exp = new SgbExpansion();
+        _sgbCache[path] = exp; // prevent recursion loops
         try
         {
-            T($"reading sgb[d={depth}] {path} (cache={_sgbCache.Count}/{_sgbCachePlacements} placements, collisions={result.Collisions.Count})");
+            T($"reading sgb[d={depth}] {path} (cache={_sgbCache.Count}/{_sgbCachePlacements} placements, collisions={result.Collisions.Count}, visuals={result.Visuals.Count})");
             var groups = _readSgb(path);
-            if (groups is null) return list;
+            if (groups is null) return exp;
             var inner = new LayoutContents();
             foreach (var grp in groups)
                 foreach (var layer in grp.Layers ?? Array.Empty<LayerCommon.Layer>())
-                    WalkLayer(layer, Matrix4x4.Identity, "sgb", inner, depth);
-            list.AddRange(inner.Collisions);
+                    WalkLayer(layer, Matrix4x4.Identity, path, inner, depth);
+            exp.Collisions.AddRange(inner.Collisions);
+            exp.Visuals.AddRange(inner.Visuals);
+            exp.Lights.AddRange(inner.Lights);
             foreach (var w in inner.Warnings) result.Warnings.Add(w);
-            if (Trace != null || list.Count > 50)
-                T($"parsed sgb[d={depth}] {path}: {groups.Length} groups, {list.Count} collision placements");
+            if (Trace != null || exp.TotalItems > 50)
+                T($"parsed sgb[d={depth}] {path}: {groups.Length} groups, {exp.Collisions.Count} collisions, {exp.Visuals.Count} visuals, {exp.Lights.Count} lights");
         }
         catch (Exception ex)
         {
             result.Warnings.Add($"{path}: {ex.Message}");
             T($"failed sgb[d={depth}] {path}: {ex.Message}");
         }
-        if (_sgbCachePlacements + list.Count > MaxCachedSgbPlacements)
+        if (_sgbCachePlacements + exp.TotalItems > MaxCachedSgbPlacements)
         {
-            // Keep the cache from holding tens of millions of placements across many shared groups:
-            // drop this list from the cache (it is still returned to the caller) so it can be collected.
             _sgbCache.Remove(path);
             if (!_sgbCacheBudgetWarned)
             {
@@ -237,8 +311,17 @@ internal sealed class LayoutReader : ILayoutSource
                 T(w);
             }
         }
-        else _sgbCachePlacements += list.Count;
-        return list;
+        else _sgbCachePlacements += exp.TotalItems;
+        return exp;
+    }
+
+    private static float MaxScale(Matrix4x4 m)
+    {
+        var sx = new Vector3(m.M11, m.M12, m.M13).Length();
+        var sy = new Vector3(m.M21, m.M22, m.M23).Length();
+        var sz = new Vector3(m.M31, m.M32, m.M33).Length();
+        var mx = MathF.Max(sx, MathF.Max(sy, sz));
+        return mx > 1e-6f ? mx : 1f;
     }
 
     private static Vector3 SafeScale(Vector3 s) => new(

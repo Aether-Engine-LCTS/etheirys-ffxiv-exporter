@@ -13,10 +13,10 @@ internal enum SurfaceKind : byte
     TerrainCollision = 4,
 }
 
-internal readonly record struct Tri(Vector3 A, Vector3 B, Vector3 C, SurfaceKind Kind)
+internal readonly record struct Tri(Vector3 A, Vector3 B, Vector3 C, SurfaceKind Kind, MaterialClass Material = MaterialClass.Empty)
 {
-    public Tri Transform(Matrix4x4 m, SurfaceKind? kind = null) =>
-        new(Vector3.Transform(A, m), Vector3.Transform(B, m), Vector3.Transform(C, m), kind ?? Kind);
+    public Tri Transform(Matrix4x4 m, SurfaceKind? kind = null, MaterialClass? material = null) =>
+        new(Vector3.Transform(A, m), Vector3.Transform(B, m), Vector3.Transform(C, m), kind ?? Kind, material ?? Material);
 
     public Vector3 Min => Vector3.Min(A, Vector3.Min(B, C));
     public Vector3 Max => Vector3.Max(A, Vector3.Max(B, C));

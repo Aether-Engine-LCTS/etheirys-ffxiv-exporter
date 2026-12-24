@@ -9,12 +9,12 @@ namespace EtheirysExporter;
 /// Heights are stored top-down: Layer 0 is the highest walkable (upward-facing) surface.
 ///
 /// Memory layout (flat primitive arrays, no per-cell heap objects):
-///  - every cell keeps its highest hit so far in <c>_topY/_topKind/_topFacing</c>;
-///  - lower hits (cells crossed by more than one surface: bridges, overhangs, duplicate
-///    terrain/collision copies) go into a compact pool chained per cell. Hits of the same facing
-///    within the merge tolerance are merged on insert, and each cell keeps at most
-///    max(Layers * 4, 16) lower hits (the highest ones), so dense multi-storey city collision
-///    (many overlapping floors, walls, boxes) cannot grow the pool without bound.
+///  - every cell keeps its highest hit so far in <c>_topY/_topKind/_topMat/_topFacing</c>;
+///  - lower hits (cells crossed by more than one surface: bridges, overhangs, multi-story
+///    interiors, duplicate terrain/collision copies) go into a compact pool chained per cell.
+///    Exact duplicates are merged on insert, and each cell keeps at most max(Layers * 3, 16)
+///    lower hits (the highest ones), so dense multi-storey city geometry cannot grow the pool
+///    without bound.
 /// </summary>
 internal sealed class HeightGrid
 {
@@ -29,18 +29,22 @@ internal sealed class HeightGrid
     /// <summary>Index: ((layer * Depth) + j) * Width + i. NaN = no surface.</summary>
     public float[] Heights { get; }
     public byte[] Kinds { get; }
+    /// <summary>Semantic MaterialClass (u8) per layer, parallel to Heights and Kinds.</summary>
+    public byte[] Materials { get; }
     /// <summary>Number of distinct walkable surfaces found in the cell (before capping at Layers).</summary>
     public byte[] LayerCounts { get; }
 
     // inline highest hit per cell
     private readonly float[] _topY;
     private readonly byte[] _topKind;
+    private readonly byte[] _topMat;
     private readonly sbyte[] _topFacing; // sbyte.MinValue = cell has no hit yet
     private const sbyte Empty = sbyte.MinValue;
 
-    // pool of lower hits: parallel arrays + per-cell singly linked chains (descending insertion order irrelevant)
+    // pool of lower hits: parallel arrays + per-cell singly linked chains
     private float[] _poolY = Array.Empty<float>();
     private byte[] _poolKind = Array.Empty<byte>();
+    private byte[] _poolMat = Array.Empty<byte>();
     private sbyte[] _poolFacing = Array.Empty<sbyte>();
     private int[] _poolNext = Array.Empty<int>();
     private int _poolCount;
@@ -52,7 +56,7 @@ internal sealed class HeightGrid
     /// <summary>Number of lower hits stored in the sparse pool (diagnostics).</summary>
     public int PooledHits => _poolCount;
 
-    public HeightGrid(float originX, float originZ, int width, int depth, int layers = 2)
+    public HeightGrid(float originX, float originZ, int width, int depth, int layers = 8)
     {
         if (width <= 0 || depth <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         OriginX = originX;
@@ -63,10 +67,12 @@ internal sealed class HeightGrid
         var cells = checked(width * depth);
         Heights = new float[checked(Layers * cells)];
         Kinds = new byte[Layers * cells];
+        Materials = new byte[Layers * cells];
         Array.Fill(Heights, Void);
         LayerCounts = new byte[cells];
         _topY = new float[cells];
         _topKind = new byte[cells];
+        _topMat = new byte[cells];
         _topFacing = new sbyte[cells];
         Array.Fill(_topFacing, Empty);
     }
@@ -77,6 +83,7 @@ internal sealed class HeightGrid
     public float CellCenterZ(int j) => OriginZ + j + 0.5f;
 
     public float GetHeight(int i, int j, int layer = 0) => Heights[Index(layer, i, j)];
+    public MaterialClass GetMaterial(int i, int j, int layer = 0) => (MaterialClass)Materials[Index(layer, i, j)];
 
     /// <summary>Rasterizes triangles, recording every surface intersection at each covered cell centre.</summary>
     public void Rasterize(IEnumerable<Tri> tris)
@@ -85,53 +92,43 @@ internal sealed class HeightGrid
     }
 
     /// <summary>Rasterizes triangles, optionally transformed into world space first.</summary>
-    public void Rasterize(IEnumerable<Tri> tris, Matrix4x4 transform, SurfaceKind? kind = null)
+    public void Rasterize(IEnumerable<Tri> tris, Matrix4x4 transform, SurfaceKind? kind = null, MaterialClass? material = null)
     {
-        foreach (var t in tris) RasterizeTriangle(t.Transform(transform, kind));
+        foreach (var t in tris) RasterizeTriangle(t.Transform(transform, kind, material));
     }
 
     /// <summary>Maximum lower hits stored per cell; the lowest excess hits are evicted.</summary>
-    private int LowerHitCap => Math.Max(Layers * 4, 16);
+    private int LowerHitCap => Math.Max(Layers * 3, 16);
 
     private int _poolFree = -1; // free list of released pool slots (linked through _poolNext)
     private int _lowerCap;
 
-    private void Record(int cell, float y, byte kind, sbyte facing)
+    private void Record(int cell, float y, byte kind, byte mat, sbyte facing)
     {
-        // Downward-facing surfaces (ceilings, undersides) are dropped by Resolve when the up direction is
-        // known, so they are never stored; they would otherwise use up the per-cell cap and pool memory.
         if (IsDown(facing)) return;
         var tf = _topFacing[cell];
         if (tf == Empty)
         {
-            _topY[cell] = y; _topKind[cell] = kind; _topFacing[cell] = facing;
+            _topY[cell] = y; _topKind[cell] = kind; _topMat[cell] = mat; _topFacing[cell] = facing;
             return;
         }
         if (y > _topY[cell])
         {
-            // new highest hit: demote the previous top into the pool
-            float oy = _topY[cell]; byte ok = _topKind[cell];
-            _topY[cell] = y; _topKind[cell] = kind; _topFacing[cell] = facing;
-            PushLower(cell, oy, ok, tf);
+            float oy = _topY[cell]; byte ok = _topKind[cell]; byte om = _topMat[cell];
+            _topY[cell] = y; _topKind[cell] = kind; _topMat[cell] = mat; _topFacing[cell] = facing;
+            PushLower(cell, oy, ok, om, tf);
             return;
         }
-        // Exact duplicate of the top (same height and facing): keep the higher-priority label.
         if (y == _topY[cell] && facing == tf)
         {
             if (Priority(kind) > Priority(_topKind[cell])) _topKind[cell] = kind;
+            if (MaterialClassifier.MergePriority(mat) > MaterialClassifier.MergePriority(_topMat[cell])) _topMat[cell] = mat;
             return;
         }
-        PushLower(cell, y, kind, facing);
+        PushLower(cell, y, kind, mat, facing);
     }
 
-    /// <summary>
-    /// Stores a lower hit. Exact duplicates (identical height and facing) are merged on insert, keeping the
-    /// higher-priority kind, and each cell keeps at most <see cref="LowerHitCap"/> lower hits: when the cap is
-    /// exceeded the lowest stored lower hit is evicted. Only exactly identical hits are merged early, because
-    /// Resolve groups hits by distance to the highest hit of each group, which later, higher hits can change;
-    /// identical hits always end up in the same group, so merging them never changes the result.
-    /// </summary>
-    private void PushLower(int cell, float y, byte kind, sbyte facing)
+    private void PushLower(int cell, float y, byte kind, byte mat, sbyte facing)
     {
         _chainHead ??= CreateHead();
         if (_lowerCap == 0) _lowerCap = LowerHitCap;
@@ -143,6 +140,7 @@ internal sealed class HeightGrid
             if (_poolY[k] == y && _poolFacing[k] == facing)
             {
                 if (Priority(kind) > Priority(_poolKind[k])) _poolKind[k] = kind;
+                if (MaterialClassifier.MergePriority(mat) > MaterialClassifier.MergePriority(_poolMat[k])) _poolMat[k] = mat;
                 return;
             }
             if (lowest < 0 || _poolY[k] < _poolY[lowest] || (_poolY[k] == _poolY[lowest] && IsDown(facing: _poolFacing[k]) && !IsDown(_poolFacing[lowest])))
@@ -150,16 +148,13 @@ internal sealed class HeightGrid
         }
         if (count >= _lowerCap)
         {
-            // Full: keep the highest hits. Evict the lowest stored hit unless the new hit is lower still.
             var lowestY = _poolY[lowest];
-            // Drop the new hit if it is below the lowest stored hit, or ties it without being more useful
-            // (a walkable hit replaces a downward-facing one at the same height).
             if (y < lowestY || (y == lowestY && (IsDown(facing) || !IsDown(_poolFacing[lowest])))) return;
-            _poolY[lowest] = y; _poolKind[lowest] = kind; _poolFacing[lowest] = facing;
+            _poolY[lowest] = y; _poolKind[lowest] = kind; _poolMat[lowest] = mat; _poolFacing[lowest] = facing;
             return;
         }
         int slot = AllocSlot();
-        _poolY[slot] = y; _poolKind[slot] = kind; _poolFacing[slot] = facing;
+        _poolY[slot] = y; _poolKind[slot] = kind; _poolMat[slot] = mat; _poolFacing[slot] = facing;
         _poolNext[slot] = _chainHead[cell];
         _chainHead[cell] = slot;
     }
@@ -180,6 +175,7 @@ internal sealed class HeightGrid
             var n = _poolY.Length == 0 ? 1024 : checked(_poolY.Length * 2);
             Array.Resize(ref _poolY, n);
             Array.Resize(ref _poolKind, n);
+            Array.Resize(ref _poolMat, n);
             Array.Resize(ref _poolFacing, n);
             Array.Resize(ref _poolNext, n);
         }
@@ -195,12 +191,11 @@ internal sealed class HeightGrid
 
     private void RasterizeTriangle(in Tri t)
     {
-        // Skip non-finite triangles defensively.
         if (!IsFinite(t.A) || !IsFinite(t.B) || !IsFinite(t.C)) return;
 
         float ax = t.A.X, az = t.A.Z, bx = t.B.X, bz = t.B.Z, cx = t.C.X, cz = t.C.Z;
         var denom = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
-        if (MathF.Abs(denom) < 1e-9f) return; // vertical or degenerate in XZ: a wall, not a floor
+        if (MathF.Abs(denom) < 1e-9f) return;
 
         var minX = MathF.Min(ax, MathF.Min(bx, cx));
         var maxX = MathF.Max(ax, MathF.Max(bx, cx));
@@ -213,10 +208,10 @@ internal sealed class HeightGrid
         var j1 = Math.Min(Depth - 1, (int)MathF.Ceiling(maxZ - OriginZ - 0.5f));
         if (i0 > i1 || j0 > j1) return;
 
-        // Y component of (B-A) x (C-A); its sign tells which way the face points.
         var ny = (t.B.Z - t.A.Z) * (t.C.X - t.A.X) - (t.B.X - t.A.X) * (t.C.Z - t.A.Z);
         var facing = (sbyte)(ny > 0 ? 1 : ny < 0 ? -1 : 0);
         var kind = (byte)t.Kind;
+        var mat = (byte)(t.Material != MaterialClass.Empty ? t.Material : MaterialClassifier.DefaultForKind(t.Kind));
 
         const float eps = -1e-5f;
         for (var j = j0; j <= j1; j++)
@@ -232,15 +227,11 @@ internal sealed class HeightGrid
                 if (w0 < eps || w1 < eps || w2 < eps) continue;
                 var y = w0 * t.A.Y + w1 * t.B.Y + w2 * t.C.Y;
                 if (!float.IsFinite(y)) continue;
-                Record(row + i, y, kind, facing);
+                Record(row + i, y, kind, mat, facing);
             }
         }
     }
 
-    /// <summary>
-    /// Counts geometric normal signs weighted by triangle area is not needed; this tallies triangles whose
-    /// face normal points to +Y vs -Y, so terrain plates (which face up) can calibrate winding.
-    /// </summary>
     public static (int positive, int negative) WindingTally(IEnumerable<Tri> tris) => WindingTally(tris, Matrix4x4.Identity);
 
     public static (int positive, int negative) WindingTally(IEnumerable<Tri> tris, Matrix4x4 transform)
@@ -258,55 +249,59 @@ internal sealed class HeightGrid
     }
 
     /// <summary>
-    /// Resolves recorded hits into layers.
-    /// Upward-facing vs downward-facing cannot be told from a single vertical sample, so hits are
-    /// treated as surfaces and merged when within <paramref name="mergeTolerance"/> yalms
-    /// (duplicate terrain/collision copies of the same ground). Layers are ordered highest first,
-    /// which gives the "highest walkable" surface in layer 0 and the surface beneath an overhang
-    /// or bridge in lower layers.
+    /// Resolves recorded hits into layers, ordered highest first, merging surfaces within
+    /// <paramref name="mergeTolerance"/> yalms and preserving the highest-priority kind and material.
     /// </summary>
     public void Resolve(float mergeTolerance = 0.05f)
     {
         var cells = Width * Depth;
-        // scratch buffers reused for every cell (sorted descending by Y)
-        var ys = new float[16];
-        var kinds = new byte[16];
-        var facings = new sbyte[16];
-        var dys = new float[16];
-        var dkinds = new byte[16];
+        var ys = new float[32];
+        var kinds = new byte[32];
+        var mats = new byte[32];
+        var facings = new sbyte[32];
+        var dys = new float[32];
+        var dkinds = new byte[32];
+        var dmats = new byte[32];
 
         for (var cell = 0; cell < cells; cell++)
         {
             if (_topFacing[cell] == Empty) continue;
             var n = 0;
-            Add(ref ys, ref kinds, ref facings, ref n, _topY[cell], _topKind[cell], _topFacing[cell]);
+            Add(ref ys, ref kinds, ref mats, ref facings, ref n, _topY[cell], _topKind[cell], _topMat[cell], _topFacing[cell]);
             if (_chainHead != null)
                 for (var k = _chainHead[cell]; k >= 0; k = _poolNext[k])
-                    Add(ref ys, ref kinds, ref facings, ref n, _poolY[k], _poolKind[k], _poolFacing[k]);
+                    Add(ref ys, ref kinds, ref mats, ref facings, ref n, _poolY[k], _poolKind[k], _poolMat[k], _poolFacing[k]);
 
-            // insertion sort, descending Y (lists are tiny)
+            // insertion sort, descending Y
             for (var a = 1; a < n; a++)
             {
-                float y = ys[a]; byte kd = kinds[a]; sbyte f = facings[a];
+                float y = ys[a]; byte kd = kinds[a]; byte mt = mats[a]; sbyte f = facings[a];
                 var b = a - 1;
-                while (b >= 0 && ys[b] < y) { ys[b + 1] = ys[b]; kinds[b + 1] = kinds[b]; facings[b + 1] = facings[b]; b--; }
-                ys[b + 1] = y; kinds[b + 1] = kd; facings[b + 1] = f;
+                while (b >= 0 && ys[b] < y)
+                {
+                    ys[b + 1] = ys[b]; kinds[b + 1] = kinds[b]; mats[b + 1] = mats[b]; facings[b + 1] = facings[b];
+                    b--;
+                }
+                ys[b + 1] = y; kinds[b + 1] = kd; mats[b + 1] = mt; facings[b + 1] = f;
             }
 
             var m = 0;
             for (var a = 0; a < n; a++)
             {
-                // Drop downward-facing surfaces (ceilings, undersides of bridges/arches) so the
-                // stored layers are walkable tops only.
                 if (UpSign != 0 && facings[a] != 0 && facings[a] != UpSign) continue;
                 if (m > 0 && MathF.Abs(dys[m - 1] - ys[a]) <= mergeTolerance)
                 {
-                    // Prefer placed-structure / terrain-plate labels over terrain collision copies.
                     if (Priority(kinds[a]) > Priority(dkinds[m - 1])) dkinds[m - 1] = kinds[a];
+                    if (MaterialClassifier.MergePriority(mats[a]) > MaterialClassifier.MergePriority(dmats[m - 1])) dmats[m - 1] = mats[a];
                     continue;
                 }
-                if (m == dys.Length) { Array.Resize(ref dys, m * 2); Array.Resize(ref dkinds, m * 2); }
-                dys[m] = ys[a]; dkinds[m] = kinds[a]; m++;
+                if (m == dys.Length)
+                {
+                    Array.Resize(ref dys, m * 2);
+                    Array.Resize(ref dkinds, m * 2);
+                    Array.Resize(ref dmats, m * 2);
+                }
+                dys[m] = ys[a]; dkinds[m] = kinds[a]; dmats[m] = mats[a]; m++;
             }
             if (m == 0) continue;
 
@@ -318,12 +313,14 @@ internal sealed class HeightGrid
                 var idx = Index(l, i, j);
                 Heights[idx] = dys[l];
                 Kinds[idx] = dkinds[l];
+                Materials[idx] = dmats[l];
             }
         }
 
         // release rasterization scratch
         _poolY = Array.Empty<float>();
         _poolKind = Array.Empty<byte>();
+        _poolMat = Array.Empty<byte>();
         _poolFacing = Array.Empty<sbyte>();
         _poolNext = Array.Empty<int>();
         _chainHead = null;
@@ -331,15 +328,17 @@ internal sealed class HeightGrid
         _poolFree = -1;
     }
 
-    private static void Add(ref float[] ys, ref byte[] kinds, ref sbyte[] facings, ref int n, float y, byte kind, sbyte facing)
+    private static void Add(ref float[] ys, ref byte[] kinds, ref byte[] mats, ref sbyte[] facings, ref int n,
+        float y, byte kind, byte mat, sbyte facing)
     {
         if (n == ys.Length)
         {
             Array.Resize(ref ys, n * 2);
             Array.Resize(ref kinds, n * 2);
+            Array.Resize(ref mats, n * 2);
             Array.Resize(ref facings, n * 2);
         }
-        ys[n] = y; kinds[n] = kind; facings[n] = facing; n++;
+        ys[n] = y; kinds[n] = kind; mats[n] = mat; facings[n] = facing; n++;
     }
 
     private static int Priority(byte kind) => kind switch
@@ -351,11 +350,6 @@ internal sealed class HeightGrid
         _ => 0,
     };
 
-    /// <summary>
-    /// Terrain collision (tr*.pcb) duplicates the terrain plates and also carries placed-object
-    /// collision in some zones. Where the top surface came from terrain collision and a terrain
-    /// plate exists at that cell, relabel it as terrain.
-    /// </summary>
     public void RelabelTerrainCollision()
     {
         for (var cell = 0; cell < Width * Depth; cell++)

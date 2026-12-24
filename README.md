@@ -21,8 +21,9 @@ etheirys-mc-region-builder (1 yalm = 1 Minecraft block).
     PlateSize * (x + 0.5, 0, z + 0.5).
   - collision/list.pcb + collision/tr{id}.pcb: terrain collision chunks (world space).
   - level/*.lgb (bg, planmap, planevent, planlive; planner.lgb is skipped because it is not a standard LGB1 layout) and nested .sgb shared groups:
-    placed object collision (.pcb) with its world transform, ExitRange zone lines, PopRange
-    arrival points, Aetherytes, and EventNPC positions.
+    placed visual render meshes (.mdl, with automatic LOD selection, skybox/horizon filtering, and per-mesh .mtrl material classification),
+    placed object collision (.pcb) with its world transform, LayLight light sources (point/spot/directional RGB + intensity + range),
+    ExitRange zone lines, PopRange arrival points, Aetherytes, and EventNPC positions.
   - Excel sheets TerritoryType, Map, PlaceName (via Lumina.Excel).
 
 Cities such as Ul'dah, Limsa Lominsa, Gridania, Ishgard, Kugane, the Crystarium, Old Sharlayan,
@@ -38,6 +39,14 @@ of the export carries on.
 ## Run it in one step
 
 ### Windows (PowerShell)
+
+Quick test on Limsa Lominsa + Middle La Noscea (`128,129,134`) first:
+
+~~~powershell
+git pull; dotnet run --project src/EtheirysExporter -c Release -- --territories 128,129,134 --out .\etheirys-limsa-v3 --verbose
+~~~
+
+Full overworld export:
 
 ~~~powershell
 git clone https://github.com/Aether-Engine-LCTS/etheirys-ffxiv-exporter.git; cd etheirys-ffxiv-exporter; dotnet run --project src/EtheirysExporter -c Release -- --out .\etheirys-export
@@ -84,8 +93,10 @@ dotnet run --project src/EtheirysExporter -c Release -- --sqpack "$HOME/Library/
                all: every territory with background data
 --all-territories  same as --mode all
 --filter       Only territories whose internal name, bg path or place name contains this text
---layers       Walkable surface layers stored per cell, highest first (default 2)
---max-cells    Safety cap on grid cells per zone (default 16000000)
+--layers       Walkable surface layers stored per cell, highest first (default 8)
+--max-cells    Safety cap on grid cells per zone (default 25000000)
+--include-visuals  Rasterize placed .mdl render meshes and classify materials (default: on)
+--collision-only   Skip placed .mdl visual meshes; rasterize terrain + .pcb collision only
 --list         Only list the territories that would be exported
 --skip-existing, --resume
                Keep zones already exported (zones/<id>_<name>/meta.json exists) and only export the rest
@@ -112,10 +123,13 @@ etheirys-export/
     heightmap.f32.gz            gzip, little-endian float32, layer 0 = highest walkable surface, NaN = void
     heightmap.json              originX, originZ, width, depth, scaleYalmsPerCell: 1.0, voidSentinel, mask legend
     surface.u8.gz               0 void, 1 terrain, 2 structure/bridge, 3 water
-    layers.f32.gz               all stored layers, one after another (layer 0 first)
+    material.u8.gz              semantic MaterialClass (u8, 0-19) for layer 0 (ships, sails, limestone, timber, roofs, glass, lamps, ...)
+    layers.f32.gz               all stored layers, one after another (layer 0 first, default 8 layers)
     layers-surface.u8.gz        surface mask for each stored layer
+    layers-material.u8.gz       semantic MaterialClass (u8, 0-19) for each stored layer
     layer-count.u8.gz           number of distinct walkable surfaces found in each cell
-    structures.json             world-space bounding boxes of placed collision meshes
+    structures.json             world-space bounding boxes of placed collision and visual meshes (with modelPath + materialClass)
+    lights.json                 light sources from .lgb/.sgb layouts (id, type, position, RGB color, intensity, range, sourceAsset)
 ~~~
 
 Grid layout: cell (i, j) is sampled at the centre (originX + i + 0.5, originZ + j + 0.5),
