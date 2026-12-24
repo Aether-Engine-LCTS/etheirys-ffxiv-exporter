@@ -20,7 +20,7 @@ etheirys-mc-region-builder (1 yalm = 1 Minecraft block).
   - bgplate/terrain.tera + bgplate/NNNN.mdl: terrain plates, each moved to its plate centre
     PlateSize * (x + 0.5, 0, z + 0.5).
   - collision/list.pcb + collision/tr{id}.pcb: terrain collision chunks (world space).
-  - level/*.lgb (bg, planmap, planevent, planlive, planner) and nested .sgb shared groups:
+  - level/*.lgb (bg, planmap, planevent, planlive; planner.lgb is skipped because it is not a standard LGB1 layout) and nested .sgb shared groups:
     placed object collision (.pcb) with its world transform, ExitRange zone lines, PopRange
     arrival points, Aetherytes, and EventNPC positions.
   - Excel sheets TerritoryType, Map, PlaceName (via Lumina.Excel).

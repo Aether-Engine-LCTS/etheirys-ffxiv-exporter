@@ -27,7 +27,8 @@ internal sealed class LayoutContents
 }
 
 /// <summary>
-/// Walks a zone's layout files (level/bg.lgb, planmap.lgb, planevent.lgb, planlive.lgb, planner.lgb)
+/// Walks a zone's layout files (level/bg.lgb, planmap.lgb, planevent.lgb, planlive.lgb; planner.lgb is
+/// deliberately not read: it is not a standard LGB1 layout and made Lumina try to allocate ~82 GB)
 /// and nested shared groups (.sgb), collecting placed collision meshes with world transforms,
 /// zone-line ExitRanges, PopRanges, Aetherytes and EventNPC positions.
 /// </summary>
@@ -65,8 +66,26 @@ internal sealed class LayoutReader : ILayoutSource
 
     public LayoutReader(GameData data)
     {
-        _readLgb = path => data.FileExists(path) ? data.GetFile<LgbFile>(path)?.Layers : null;
-        _readSgb = path => data.FileExists(path) ? data.GetFile<SgbFile>(path)?.LayerGroups : null;
+        _readLgb = path => ReadChecked<LgbFile, LayerCommon.Layer[]>(data, path, LayoutHeader.IsValidLgb, f => f.Layers);
+        _readSgb = path => ReadChecked<SgbFile, LayerGroup[]>(data, path, LayoutHeader.IsValidSgb, f => f.LayerGroups);
+    }
+
+    private delegate bool HeaderCheck(ReadOnlySpan<byte> data, out string reason);
+
+    /// <summary>
+    /// Reads the raw bytes first (GameData.GetFile returns a plain FileResource, whose LoadFile does nothing),
+    /// checks the header, and only then lets Lumina parse the file. A bad header throws so the caller logs a warning.
+    /// </summary>
+    private static TOut? ReadChecked<TFile, TOut>(GameData data, string path, HeaderCheck check, Func<TFile, TOut?> select)
+        where TFile : Lumina.Data.FileResource
+    {
+        if (!data.FileExists(path)) return default;
+        var raw = data.GetFile(path)?.Data;
+        if (raw is null) return default;
+        if (!check(raw, out var reason))
+            throw new InvalidDataException($"skipped: not a valid {typeof(TFile).Name} layout header ({reason})");
+        var f = data.GetFile<TFile>(path);
+        return f is null ? default : select(f);
     }
 
     /// <summary>Test hook: supplies layout layers directly instead of reading sqpack through Lumina.</summary>
@@ -79,7 +98,7 @@ internal sealed class LayoutReader : ILayoutSource
     /// <summary>Drops cached shared-group contents (called between zones).</summary>
     public void ClearCaches() { _sgbCache.Clear(); _sgbCachePlacements = 0; _sgbCacheBudgetWarned = false; }
 
-    public static readonly string[] LayoutFiles = { "bg.lgb", "planmap.lgb", "planevent.lgb", "planlive.lgb", "planner.lgb" };
+    public static readonly string[] LayoutFiles = { "bg.lgb", "planmap.lgb", "planevent.lgb", "planlive.lgb" };
 
     public LayoutContents ReadZone(string basePath)
     {
