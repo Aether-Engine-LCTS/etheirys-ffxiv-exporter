@@ -8,7 +8,7 @@ internal sealed class Options
     public bool AllTerritories { get; set; }
     public string? Filter { get; set; }
     public int Layers { get; set; } = 2;
-    public int MaxCells { get; set; } = 16_000_000;
+    public int MaxCells { get; set; } = 25_000_000;
     public bool ListOnly { get; set; }
     public bool SkipExisting { get; set; }
     public bool Help { get; set; }
@@ -73,7 +73,7 @@ internal sealed class Options
           --all-territories  same as --mode all
           --filter       Only territories whose internal name, bg path or place name contains this text
           --layers       Walkable surface layers stored per cell, highest first (default 2)
-          --max-cells    Safety cap on grid cells per zone (default 16000000)
+          --max-cells    Safety cap on grid cells per zone (default 25000000)
           --list         Only list the territories that would be exported
           --skip-existing, --resume
                          Keep zones already exported (zones/<id>_<name>/meta.json exists) and only export the rest

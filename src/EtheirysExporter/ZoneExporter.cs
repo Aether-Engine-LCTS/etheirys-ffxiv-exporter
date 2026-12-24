@@ -68,8 +68,8 @@ internal struct Rect2
 
 internal sealed class ZoneExporter
 {
-    /// <summary>Hard cap on either grid dimension (4096 x 4096 = 16.7M cells).</summary>
-    public const int MaxGridDimension = 4096;
+    /// <summary>Hard cap on either grid dimension (6144 x 6144).</summary>
+    public const int MaxGridDimension = 6144;
     /// <summary>How far (yalms) placed geometry may extend past the terrain / list.pcb core and still grow the grid.</summary>
     private const float CoreMargin = 256f;
 
