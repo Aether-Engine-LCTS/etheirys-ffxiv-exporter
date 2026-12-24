@@ -1,0 +1,145 @@
+# etheirys-ffxiv-exporter
+
+Read-only, cross-platform (Windows and macOS) command-line exporter that reads a local
+FINAL FANTASY XIV installation and writes **derived numeric data** for the whole explorable
+world: 1-yalm elevation grids, surface masks, structure footprints, and coordinate /
+zone-line stitching metadata. It is the first step toward a 1:1 scale Etheirys world in
+etheirys-mc-region-builder (1 yalm = 1 Minecraft block).
+
+> Work in progress. There are no releases or version tags on purpose: nothing is a release
+> until the 1:1 world is ready to walk through.
+
+## What it does and does not do
+
+- **Read-only.** The game files are opened through [Lumina](https://github.com/NotAdam/Lumina)
+  for reading only. The exporter also refuses to write its output inside the sqpack folder.
+- **Derived numbers only.** Output is elevation grids, bounding boxes, and coordinates plus
+  zone / place / aetheryte identifiers. No textures, models, audio, or game text beyond those
+  identifiers are extracted or written.
+- Per zone it reads:
+  - bgplate/terrain.tera + bgplate/NNNN.mdl: terrain plates, each moved to its plate centre
+    PlateSize * (x + 0.5, 0, z + 0.5).
+  - collision/list.pcb + collision/tr{id}.pcb: terrain collision chunks (world space).
+  - level/*.lgb (bg, planmap, planevent, planlive, planner) and nested .sgb shared groups:
+    placed object collision (.pcb) with its world transform, ExitRange zone lines, PopRange
+    arrival points, Aetherytes, and EventNPC positions.
+  - Excel sheets TerritoryType, Map, PlaceName (via Lumina.Excel).
+
+Cities such as Ul'dah, Limsa Lominsa, Gridania, Ishgard, Kugane, the Crystarium, Old Sharlayan,
+Radz-at-Han and Tuliyollal are built from collision, so they export from .pcb even when
+there is no terrain plate. A zone that fails or lacks data is logged and skipped; the rest
+of the export carries on.
+
+## Requirements
+
+- **.NET 10 SDK** (Lumina 8.x targets .NET 10): <https://dotnet.microsoft.com/download/dotnet/10.0>
+- A local FFXIV install (Windows launcher, Steam, XIV on Mac, or the official Mac client).
+
+## Run it in one step
+
+### Windows (PowerShell)
+
+~~~powershell
+git clone https://github.com/Aether-Engine-LCTS/etheirys-ffxiv-exporter.git; cd etheirys-ffxiv-exporter; dotnet run --project src/EtheirysExporter -c Release -- --out .\etheirys-export
+~~~
+
+If auto-detect picks the wrong install, pass it explicitly:
+
+~~~powershell
+dotnet run --project src/EtheirysExporter -c Release -- --sqpack "C:\Program Files (x86)\SquareEnix\FINAL FANTASY XIV - A Realm Reborn\game\sqpack" --out .\etheirys-export
+~~~
+
+### macOS (Terminal)
+
+~~~bash
+git clone https://github.com/Aether-Engine-LCTS/etheirys-ffxiv-exporter.git && cd etheirys-ffxiv-exporter && dotnet run --project src/EtheirysExporter -c Release -- --out ./etheirys-export
+~~~
+
+Explicit path for XIV on Mac:
+
+~~~bash
+dotnet run --project src/EtheirysExporter -c Release -- --sqpack "$HOME/Library/Application Support/XIV on Mac/wineprefix/drive_c/Program Files (x86)/SquareEnix/FINAL FANTASY XIV - A Realm Reborn/game/sqpack" --out ./etheirys-export
+~~~
+
+### Auto-detected install locations
+
+| Platform | Location |
+| --- | --- |
+| Windows | C:\Program Files (x86)\SquareEnix\FINAL FANTASY XIV - A Realm Reborn\game\sqpack |
+| Windows (Steam) | C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY XIV Online\game\sqpack |
+| Windows (XIVLauncher) | %APPDATA%\XIVLauncher\ffxiv\game\sqpack |
+| macOS (XIV on Mac) | ~/Library/Application Support/XIV on Mac/wineprefix/drive_c/Program Files (x86)/SquareEnix/FINAL FANTASY XIV - A Realm Reborn/game/sqpack |
+| macOS (official client) | ~/Library/Application Support/FINAL FANTASY XIV ONLINE/Bottles/published_Final_Fantasy/drive_c/Program Files (x86)/SquareEnix/FINAL FANTASY XIV - A Realm Reborn/game/sqpack |
+
+--sqpack also accepts the install folder or the game folder above sqpack.
+
+## Options
+
+~~~
+--sqpack, -s   Path to the game's sqpack folder (auto-detected if omitted)
+--out, -o      Output folder (default: ./etheirys-export)
+--zones, -z    Comma-separated TerritoryType ids (overrides --mode)
+--mode         overworld (default): field zones, cities/towns, housing districts, Gold Saucer,
+               keeping the lowest TerritoryType row per background (instanced copies skipped)
+               all: every territory with background data
+--all-territories  same as --mode all
+--filter       Only territories whose internal name, bg path or place name contains this text
+--layers       Walkable surface layers stored per cell, highest first (default 2)
+--max-cells    Safety cap on grid cells per zone (default 16000000)
+--list         Only list the territories that would be exported
+--help, -h     Show help
+~~~
+
+--list is a quick, harmless first check that the install was found:
+
+~~~bash
+dotnet run --project src/EtheirysExporter -c Release -- --list
+~~~
+
+## Output
+
+~~~
+etheirys-export/
+  manifest.json                 export summary, game versions, per-zone bounds, zone-line adjacency graph
+  zones/<territoryId>_<bg>/
+    meta.json                   TerritoryType, Map (SizeFactor, OffsetX, OffsetY), place names,
+                                aetherytes, zone lines (ExitRange + destination arrival point),
+                                pop ranges, NPC clusters, warnings
+    heightmap.f32.gz            gzip, little-endian float32, layer 0 = highest walkable surface, NaN = void
+    heightmap.json              originX, originZ, width, depth, scaleYalmsPerCell: 1.0, voidSentinel, mask legend
+    surface.u8.gz               0 void, 1 terrain, 2 structure/bridge, 3 water
+    layers.f32.gz               all stored layers, one after another (layer 0 first)
+    layers-surface.u8.gz        surface mask for each stored layer
+    layer-count.u8.gz           number of distinct walkable surfaces found in each cell
+    structures.json             world-space bounding boxes of placed collision meshes
+~~~
+
+Grid layout: cell (i, j) is sampled at the centre (originX + i + 0.5, originZ + j + 0.5),
+row-major with index j * width + i. Downward-facing surfaces (ceilings, undersides of
+bridges) are dropped, so each stored layer is a walkable top. Layer 1 holds the surface below
+an overhang or bridge where there is one.
+
+Zone stitching: each ExitRange records its position, destination TerritoryType, and the
+destination instance id; when that instance is found in the destination zone's layouts, its
+arrival position is written as destPosition. manifest.json also has the directed
+adjacency graph built from these zone lines.
+
+## Build and test
+
+~~~bash
+dotnet build -c Release
+dotnet test -c Release
+~~~
+
+The tests use synthetic .pcb, .tera and .mdl files, so they do not need the game.
+
+## Known caveats
+
+- This has not yet been run against a real FFXIV installation (the build machine has none).
+  The format readers follow the layouts documented by Lumina, Physis, SaintCoinach and
+  FFXIVClientStructs, and are covered by synthetic tests, but the first run on a real
+  sqpack is the real validation. Please share the console output if a zone warns or fails.
+- Terrain plate winding is used to work out which triangle side faces up. If a zone has no
+  terrain, collision winding is used instead, which may be less reliable.
+- Placed collision is only included when a layout object references a .pcb file.
+- Seasonal festival layers are skipped.

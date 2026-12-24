@@ -1,0 +1,6 @@
+bin/
+obj/
+etheirys-export/
+*.user
+.vs/
+.idea/
