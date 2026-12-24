@@ -11,8 +11,10 @@ namespace EtheirysExporter;
 /// Memory layout (flat primitive arrays, no per-cell heap objects):
 ///  - every cell keeps its highest hit so far in <c>_topY/_topKind/_topFacing</c>;
 ///  - lower hits (cells crossed by more than one surface: bridges, overhangs, duplicate
-///    terrain/collision copies) go into a compact append-only pool chained per cell.
-/// On typical terrain the pool stays small compared with the grid itself.
+///    terrain/collision copies) go into a compact pool chained per cell. Hits of the same facing
+///    within the merge tolerance are merged on insert, and each cell keeps at most
+///    max(Layers * 4, 16) lower hits (the highest ones), so dense multi-storey city collision
+///    (many overlapping floors, walls, boxes) cannot grow the pool without bound.
 /// </summary>
 internal sealed class HeightGrid
 {
@@ -88,8 +90,17 @@ internal sealed class HeightGrid
         foreach (var t in tris) RasterizeTriangle(t.Transform(transform, kind));
     }
 
+    /// <summary>Maximum lower hits stored per cell; the lowest excess hits are evicted.</summary>
+    private int LowerHitCap => Math.Max(Layers * 4, 16);
+
+    private int _poolFree = -1; // free list of released pool slots (linked through _poolNext)
+    private int _lowerCap;
+
     private void Record(int cell, float y, byte kind, sbyte facing)
     {
+        // Downward-facing surfaces (ceilings, undersides) are dropped by Resolve when the up direction is
+        // known, so they are never stored; they would otherwise use up the per-cell cap and pool memory.
+        if (IsDown(facing)) return;
         var tf = _topFacing[cell];
         if (tf == Empty)
         {
@@ -99,16 +110,71 @@ internal sealed class HeightGrid
         if (y > _topY[cell])
         {
             // new highest hit: demote the previous top into the pool
-            PushLower(cell, _topY[cell], _topKind[cell], tf);
+            float oy = _topY[cell]; byte ok = _topKind[cell];
             _topY[cell] = y; _topKind[cell] = kind; _topFacing[cell] = facing;
+            PushLower(cell, oy, ok, tf);
+            return;
+        }
+        // Exact duplicate of the top (same height and facing): keep the higher-priority label.
+        if (y == _topY[cell] && facing == tf)
+        {
+            if (Priority(kind) > Priority(_topKind[cell])) _topKind[cell] = kind;
             return;
         }
         PushLower(cell, y, kind, facing);
     }
 
+    /// <summary>
+    /// Stores a lower hit. Exact duplicates (identical height and facing) are merged on insert, keeping the
+    /// higher-priority kind, and each cell keeps at most <see cref="LowerHitCap"/> lower hits: when the cap is
+    /// exceeded the lowest stored lower hit is evicted. Only exactly identical hits are merged early, because
+    /// Resolve groups hits by distance to the highest hit of each group, which later, higher hits can change;
+    /// identical hits always end up in the same group, so merging them never changes the result.
+    /// </summary>
     private void PushLower(int cell, float y, byte kind, sbyte facing)
     {
         _chainHead ??= CreateHead();
+        if (_lowerCap == 0) _lowerCap = LowerHitCap;
+        var count = 0;
+        var lowest = -1;
+        for (var k = _chainHead[cell]; k >= 0; k = _poolNext[k])
+        {
+            count++;
+            if (_poolY[k] == y && _poolFacing[k] == facing)
+            {
+                if (Priority(kind) > Priority(_poolKind[k])) _poolKind[k] = kind;
+                return;
+            }
+            if (lowest < 0 || _poolY[k] < _poolY[lowest] || (_poolY[k] == _poolY[lowest] && IsDown(facing: _poolFacing[k]) && !IsDown(_poolFacing[lowest])))
+                lowest = k;
+        }
+        if (count >= _lowerCap)
+        {
+            // Full: keep the highest hits. Evict the lowest stored hit unless the new hit is lower still.
+            var lowestY = _poolY[lowest];
+            // Drop the new hit if it is below the lowest stored hit, or ties it without being more useful
+            // (a walkable hit replaces a downward-facing one at the same height).
+            if (y < lowestY || (y == lowestY && (IsDown(facing) || !IsDown(_poolFacing[lowest])))) return;
+            _poolY[lowest] = y; _poolKind[lowest] = kind; _poolFacing[lowest] = facing;
+            return;
+        }
+        int slot = AllocSlot();
+        _poolY[slot] = y; _poolKind[slot] = kind; _poolFacing[slot] = facing;
+        _poolNext[slot] = _chainHead[cell];
+        _chainHead[cell] = slot;
+    }
+
+    /// <summary>True if this facing is a downward-facing surface that Resolve would drop.</summary>
+    private bool IsDown(sbyte facing) => UpSign != 0 && facing != 0 && facing != UpSign;
+
+    private int AllocSlot()
+    {
+        if (_poolFree >= 0)
+        {
+            var slot = _poolFree;
+            _poolFree = _poolNext[slot];
+            return slot;
+        }
         if (_poolCount == _poolY.Length)
         {
             var n = _poolY.Length == 0 ? 1024 : checked(_poolY.Length * 2);
@@ -117,10 +183,7 @@ internal sealed class HeightGrid
             Array.Resize(ref _poolFacing, n);
             Array.Resize(ref _poolNext, n);
         }
-        var k = _poolCount++;
-        _poolY[k] = y; _poolKind[k] = kind; _poolFacing[k] = facing;
-        _poolNext[k] = _chainHead[cell];
-        _chainHead[cell] = k;
+        return _poolCount++;
     }
 
     private int[] CreateHead()
@@ -265,6 +328,7 @@ internal sealed class HeightGrid
         _poolNext = Array.Empty<int>();
         _chainHead = null;
         _poolCount = 0;
+        _poolFree = -1;
     }
 
     private static void Add(ref float[] ys, ref byte[] kinds, ref sbyte[] facings, ref int n, float y, byte kind, sbyte facing)

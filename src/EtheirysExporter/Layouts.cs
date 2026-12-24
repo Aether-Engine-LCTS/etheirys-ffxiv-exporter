@@ -31,12 +31,40 @@ internal sealed class LayoutContents
 /// and nested shared groups (.sgb), collecting placed collision meshes with world transforms,
 /// zone-line ExitRanges, PopRanges, Aetherytes and EventNPC positions.
 /// </summary>
-internal sealed class LayoutReader
+/// <summary>Reads a zone's layouts (implemented by <see cref="LayoutReader"/>; tests can substitute a fake).</summary>
+internal interface ILayoutSource
 {
-    private readonly GameData _data;
+    LayoutContents ReadZone(string basePath);
+    void ClearCaches();
+}
+
+internal sealed class LayoutReader : ILayoutSource
+{
+    /// <summary>Deepest nested shared-group level expanded (the zone layouts themselves are depth 0).</summary>
+    public const int MaxSharedGroupDepth = 8;
+
+    /// <summary>
+    /// Safety cap on collision placements collected for one zone or one shared group. Normal cities have far
+    /// fewer; the cap only stops runaway growth if shared groups reference each other in a multiplying DAG.
+    /// </summary>
+    public const int MaxCollisionPlacements = 2_000_000;
+
+    private readonly Func<string, LayerCommon.Layer[]?> _readLgb;
+    private readonly Func<string, LayerGroup[]?> _readSgb;
     private readonly Dictionary<string, List<CollisionPlacement>> _sgbCache = new(StringComparer.OrdinalIgnoreCase);
 
-    public LayoutReader(GameData data) => _data = data;
+    public LayoutReader(GameData data)
+    {
+        _readLgb = path => data.FileExists(path) ? data.GetFile<LgbFile>(path)?.Layers : null;
+        _readSgb = path => data.FileExists(path) ? data.GetFile<SgbFile>(path)?.LayerGroups : null;
+    }
+
+    /// <summary>Test hook: supplies layout layers directly instead of reading sqpack through Lumina.</summary>
+    internal LayoutReader(Func<string, LayerCommon.Layer[]?> readLgb, Func<string, LayerGroup[]?> readSgb)
+    {
+        _readLgb = readLgb;
+        _readSgb = readSgb;
+    }
 
     /// <summary>Drops cached shared-group contents (called between zones).</summary>
     public void ClearCaches() => _sgbCache.Clear();
@@ -49,19 +77,18 @@ internal sealed class LayoutReader
         foreach (var lf in LayoutFiles)
         {
             var path = basePath + "level/" + lf;
-            LgbFile? lgb = null;
+            LayerCommon.Layer[]? layers = null;
             try
             {
-                if (!_data.FileExists(path)) continue;
-                lgb = _data.GetFile<LgbFile>(path);
+                layers = _readLgb(path);
             }
             catch (Exception ex)
             {
                 result.Warnings.Add($"{path}: {ex.Message}");
             }
-            if (lgb is null) continue;
+            if (layers is null) continue;
             result.FilesRead.Add(path);
-            foreach (var layer in lgb.Layers ?? Array.Empty<LayerCommon.Layer>())
+            foreach (var layer in layers)
                 WalkLayer(layer, Matrix4x4.Identity, lf, result, 0);
         }
         return result;
@@ -96,9 +123,13 @@ internal sealed class LayoutReader
                 }
                 case LayerEntryType.SharedGroup when inst.Object is LayerCommon.SharedGroupInstanceObject sg:
                 {
-                    if (depth > 8 || string.IsNullOrEmpty(sg.AssetPath)) break;
-                    foreach (var c in LoadSgb(Normalize(sg.AssetPath), result))
+                    if (depth >= MaxSharedGroupDepth || string.IsNullOrEmpty(sg.AssetPath)) break;
+                    if (result.Collisions.Count >= MaxCollisionPlacements) { CapWarn(result); break; }
+                    foreach (var c in LoadSgb(Normalize(sg.AssetPath), result, depth + 1))
+                    {
+                        if (result.Collisions.Count >= MaxCollisionPlacements) { CapWarn(result); break; }
                         result.Collisions.Add(c with { Transform = c.Transform * world, Source = source });
+                    }
                     break;
                 }
                 case LayerEntryType.ExitRange when inst.Object is LayerCommon.ExitRangeInstanceObject ex:
@@ -119,22 +150,34 @@ internal sealed class LayoutReader
         }
     }
 
-    /// <summary>Returns collision placements inside a shared group, relative to the group's origin.</summary>
-    private List<CollisionPlacement> LoadSgb(string path, LayoutContents result)
+    private void CapWarn(LayoutContents result)
+    {
+        var w = $"layout collision placements reached the safety cap ({MaxCollisionPlacements}); further shared-group placements were skipped";
+        if (!result.Warnings.Contains(w)) result.Warnings.Add(w);
+    }
+
+    /// <summary>
+    /// Returns collision placements inside a shared group, relative to the group's origin.
+    /// <paramref name="depth"/> is the nesting level of this shared group (1 = referenced directly from a zone layout).
+    /// Cached per path for the current zone. If the same shared group is reached at different depths, the cached
+    /// expansion is the one from the depth where it was first loaded; the depth limit is only a safety net
+    /// against runaway nesting, so this does not affect normal layouts.
+    /// </summary>
+    private List<CollisionPlacement> LoadSgb(string path, LayoutContents result, int depth)
     {
         if (_sgbCache.TryGetValue(path, out var cached)) return cached;
         var list = new List<CollisionPlacement>();
         _sgbCache[path] = list; // prevent recursion loops
         try
         {
-            if (!_data.FileExists(path)) return list;
-            var sgb = _data.GetFile<SgbFile>(path);
-            if (sgb?.LayerGroups is null) return list;
+            var groups = _readSgb(path);
+            if (groups is null) return list;
             var inner = new LayoutContents();
-            foreach (var grp in sgb.LayerGroups)
+            foreach (var grp in groups)
                 foreach (var layer in grp.Layers ?? Array.Empty<LayerCommon.Layer>())
-                    WalkLayer(layer, Matrix4x4.Identity, "sgb", inner, 1);
+                    WalkLayer(layer, Matrix4x4.Identity, "sgb", inner, depth);
             list.AddRange(inner.Collisions);
+            foreach (var w in inner.Warnings) result.Warnings.Add(w);
         }
         catch (Exception ex)
         {

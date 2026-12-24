@@ -146,6 +146,17 @@ The tests use synthetic .pcb, .tera and .mdl files, so they do not need the game
 - Placed collision is only included when a layout object references a .pcb file.
 - Seasonal festival layers are skipped.
 
+### Seeing it in Task Manager (Windows)
+
+`dotnet run` starts the exporter as a child process, which Task Manager usually collapses under
+Windows Terminal / PowerShell, so it can look like the exporter is not running. Build once and run
+the binary directly instead; it then shows up as its own process named `etheirys-ffxiv-exporter`:
+
+~~~powershell
+dotnet build -c Release
+.\src\EtheirysExporter\bin\Release\net10.0\etheirys-ffxiv-exporter.exe --sqpack "<full install>\game\sqpack" --out .\etheirys-export --skip-existing
+~~~
+
 ## Memory and progress
 
 Each zone prints a line when it starts (`[i/N] id name (Place) ...`) and, when it finishes,
@@ -155,6 +166,24 @@ Geometry is streamed: each terrain plate, `tr*.pcb` chunk and placed collision m
 rasterized into the grid and then dropped, and per-zone caches are cleared between zones.
 The grid itself uses flat arrays (highest hit per cell inline, lower hits in a compact pool)
 instead of one `List` per cell.
+
+Dense cities (Ul'dah, Limsa Lominsa, ...) stack many overlapping collision surfaces in the same
+cell. Each cell stores at most max(4 x layers, 16) lower hits: exactly identical hits are merged
+when recorded, and if a cell still exceeds the cap the lowest hits are evicted, so the pool is
+bounded by the grid size (about 10 bytes per pooled hit). Only exactly identical hits are merged
+early, because the layer grouping depends on the highest hit of each group, which a later,
+higher hit can change.
+
+Within a zone each stage prints a short line with the process memory, for example after reading
+the layouts, after the grid bounds are known (`bounds WxD (N placements, M chunks, ...)`), after
+terrain rasterization, during placed-mesh rasterization for large zones, and after resolving
+layers. If a zone ever stalls or grows, the last stage line shows where.
+
+Lumina's file cache is disabled (`CacheFileResources = false`); even when enabled it only keeps
+weak references, so it cannot pin file data. Layout data kept across zones for zone-line
+stitching is limited to exit ranges and instance positions; collision placement lists are not
+retained. Nested shared groups (`.sgb`) are expanded at most 8 levels deep, with a safety cap on
+placements per zone.
 
 Grid bounds are anchored to the walkable core (terrain plates, otherwise `list.pcb` chunk
 bounds). Placed geometry further than 256 yalms outside that core (skyboxes, distant

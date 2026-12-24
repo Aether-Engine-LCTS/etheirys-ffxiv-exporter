@@ -74,9 +74,18 @@ internal sealed class ZoneExporter
     private const float CoreMargin = 256f;
 
     private readonly IGameSource _src;
-    private readonly LayoutReader? _layouts;
+    private readonly ILayoutSource? _layouts;
     private readonly Options _opt;
-    private readonly Dictionary<uint, LayoutContents> _layoutCache = new();
+
+    /// <summary>
+    /// Lightweight cross-zone cache: only what zone-line stitching and --skip-existing need (exit ranges and
+    /// instance positions). Full layout contents, including the (possibly huge) collision placement lists,
+    /// are never retained across zones.
+    /// </summary>
+    private readonly Dictionary<uint, LayoutIndex> _layoutIndex = new();
+
+    /// <summary>Per-zone cache of placed .pcb local bounds, so each distinct mesh is read once (cleared after every zone).</summary>
+    private readonly Dictionary<string, Bounds3?> _boundsCache = new(StringComparer.OrdinalIgnoreCase);
 
     // Per-zone cache of placed collision meshes (cleared after every zone).
     private readonly Dictionary<string, List<Tri>?> _pcbCache = new(StringComparer.OrdinalIgnoreCase);
@@ -84,26 +93,40 @@ internal sealed class ZoneExporter
 
     public List<ZoneLineRecord> ZoneLines { get; } = new();
 
-    public ZoneExporter(IGameSource src, LayoutReader? layouts, Options opt)
+    /// <summary>Receives short stage progress lines while a zone is exported (null = silent).</summary>
+    public Action<string>? Progress { get; set; }
+
+    public ZoneExporter(IGameSource src, ILayoutSource? layouts, Options opt)
     {
         _src = src;
         _layouts = layouts;
         _opt = opt;
     }
 
-    private LayoutContents LayoutsFor(TerritoryInfo t)
+    private LayoutContents ReadLayouts(TerritoryInfo t) => _layouts?.ReadZone(t.BasePath) ?? new LayoutContents();
+
+    private LayoutIndex IndexFor(TerritoryInfo t)
     {
-        if (_layoutCache.TryGetValue(t.Id, out var l)) return l;
-        l = _layouts?.ReadZone(t.BasePath) ?? new LayoutContents();
-        _layoutCache[t.Id] = l;
-        return l;
+        if (_layoutIndex.TryGetValue(t.Id, out var idx)) return idx;
+        var l = ReadLayouts(t);
+        idx = new LayoutIndex(l.Exits, l.InstancePositions);
+        _layoutIndex[t.Id] = idx;
+        l.Collisions.Clear();
+        return idx;
     }
+
+    /// <summary>Number of territories whose lightweight layout index is cached (diagnostics/tests).</summary>
+    internal int CachedLayoutIndexes => _layoutIndex.Count;
+
+    /// <summary>Total collision placements retained in cross-zone caches; always 0 by design (diagnostics/tests).</summary>
+    internal int RetainedCollisionPlacements => 0;
 
     /// <summary>Drops per-zone caches so memory does not accumulate across the whole-world export.</summary>
     public void ReleaseZoneResources()
     {
         _pcbCache.Clear();
         _pcbCacheTriangles = 0;
+        _boundsCache.Clear();
         _layouts?.ClearCaches();
     }
 
@@ -237,7 +260,7 @@ internal sealed class ZoneExporter
         {
             summary.Warnings.Add("could not read existing meta.json: " + ex.Message);
         }
-        var layouts = LayoutsFor(t);
+        var layouts = IndexFor(t);
         summary.ExitCount = layouts.Exits.Count;
         foreach (var ex in layouts.Exits) ZoneLines.Add(MakeZoneLine(t, ex, allById));
         return summary;
@@ -248,7 +271,7 @@ internal sealed class ZoneExporter
         Vector3? dest = null;
         if (ex.DestTerritoryId != 0 && allById.TryGetValue(ex.DestTerritoryId, out var dt))
         {
-            var dl = LayoutsFor(dt);
+            var dl = IndexFor(dt);
             if (dl.InstancePositions.TryGetValue(ex.DestInstanceId, out var dp)) dest = dp;
         }
         return new ZoneLineRecord(t.Id, ex.InstanceId, ex.Position.X, ex.Position.Y, ex.Position.Z,
@@ -303,8 +326,10 @@ internal sealed class ZoneExporter
         var chunks = ReadTerrainChunks(t, out var listBounds, warnings);
 
         // 3. Placed object collision from layouts: resolve paths once, compute world AABBs cheaply.
-        var layouts = LayoutsFor(t);
+        var layouts = ReadLayouts(t);
+        _layoutIndex[t.Id] = new LayoutIndex(layouts.Exits, layouts.InstancePositions);
         warnings.AddRange(layouts.Warnings);
+        Stage($"layouts read: {layouts.Collisions.Count} collision placements, {layouts.InstancePositions.Count} instances, {chunks.Count} list.pcb chunks, terrain plates {terrain?.PlateCount ?? 0}");
         var structureBoxes = new List<object>();
         var placements = new List<(CollisionPlacement Placement, IGrouping<string, CollisionPlacement> Group, string? Path, Rect2 Bounds)>();
         var missingPaths = new SortedSet<string>(StringComparer.Ordinal);
@@ -317,13 +342,18 @@ internal sealed class ZoneExporter
             if (path is null) { missingCollision++; missingPaths.Add(placement.Path); }
             else
             {
-                try
+                if (!_boundsCache.TryGetValue(path, out var local))
                 {
-                    var bytes = _src.ReadBytes(path);
-                    if (bytes != null && !PcbReader.IsList(bytes)) bounds = TransformBounds(PcbReader.ReadMeshBounds(bytes), placement.Transform);
-                    else path = null;
+                    try
+                    {
+                        var bytes = _src.ReadBytes(path);
+                        local = bytes != null && !PcbReader.IsList(bytes) ? PcbReader.ReadMeshBounds(bytes) : null;
+                    }
+                    catch (Exception ex) { warnings.Add($"{path}: {ex.Message}"); local = null; }
+                    _boundsCache[path] = local;
                 }
-                catch (Exception ex) { warnings.Add($"{path}: {ex.Message}"); path = null; }
+                if (local is { } lb) bounds = TransformBounds(lb, placement.Transform);
+                else path = null;
                 if (path is null) { missingCollision++; missingPaths.Add(placement.Path); }
             }
             placements.Add((placement, group, path, bounds));
@@ -419,6 +449,10 @@ internal sealed class ZoneExporter
             if (gridRect.Valid) coreSource = "placed geometry";
         }
 
+        if (gridRect.Valid)
+            Stage($"bounds {(int)MathF.Ceiling(gridRect.MaxX) - (int)MathF.Floor(gridRect.MinX)}x{(int)MathF.Ceiling(gridRect.MaxZ) - (int)MathF.Floor(gridRect.MinZ)} ({placements.Count} placements, {chunks.Count} chunks, from {coreSource})");
+        else Stage("bounds: no geometry found");
+
         HeightGrid? grid = null;
         float minX = gridRect.MinX, maxX = gridRect.MaxX, minZ = gridRect.MinZ, maxZ = gridRect.MaxZ;
         if (gridRect.Valid && maxX > minX && maxZ > minZ)
@@ -466,6 +500,7 @@ internal sealed class ZoneExporter
                     }
                 }
                 grid.UpSign = pos == neg ? 0 : pos > neg ? 1 : -1;
+                Stage($"grid {grid.Width}x{grid.Depth} allocated, winding calibrated");
 
                 // Pass B: rasterize, streaming each plate / chunk / placed mesh and discarding it right away.
                 if (terrain != null)
@@ -483,16 +518,27 @@ internal sealed class ZoneExporter
                     if (mesh is null) continue;
                     grid.Rasterize(mesh);
                 }
+                Stage($"terrain rasterized, {grid.PooledHits} pooled lower hits");
+                var done = 0;
+                var step = Math.Max(1, placements.Count / 10);
                 foreach (var p in placements)
                 {
+                    done++;
+                    if (done % step == 0 && placements.Count >= 2000)
+                        Stage($"placed meshes {done}/{placements.Count}, {grid.PooledHits} pooled lower hits");
                     var placement = p.Placement;
                     var mesh = p.Path is null ? null : LoadPcb(p.Path, SurfaceKind.Structure, warnings);
-                    if (mesh is null) continue;
-                    var world = mesh!.Select(tr => tr.Transform(placement.Transform, SurfaceKind.Structure)).ToList();
-                    if (world.Count == 0) continue;
-                    grid.Rasterize(world);
-                    var mn = world.Select(w => w.Min).Aggregate(Vector3.Min);
-                    var mx2 = world.Select(w => w.Max).Aggregate(Vector3.Max);
+                    if (mesh is null || mesh.Count == 0) continue;
+                    // Transform on the fly: no per-placement copy of the world-space triangle list.
+                    grid.Rasterize(mesh, placement.Transform, SurfaceKind.Structure);
+                    var mn = new Vector3(float.PositiveInfinity);
+                    var mx2 = new Vector3(float.NegativeInfinity);
+                    foreach (var tr in mesh)
+                    {
+                        var w = tr.Transform(placement.Transform);
+                        mn = Vector3.Min(mn, w.Min);
+                        mx2 = Vector3.Max(mx2, w.Max);
+                    }
                     structureBoxes.Add(new
                     {
                         collision = placement.Path,
@@ -501,10 +547,12 @@ internal sealed class ZoneExporter
                         position = R(placement.Transform.Translation),
                         min = R(mn),
                         max = R(mx2),
-                        triangles = world.Count,
+                        triangles = mesh.Count,
                     });
                 }
+                Stage($"placed meshes rasterized, {grid.PooledHits} pooled lower hits; resolving layers");
                 grid.Resolve();
+                Stage("layers resolved");
                 grid.RelabelTerrainCollision();
             }
         }
@@ -646,6 +694,13 @@ internal sealed class ZoneExporter
         return filtered.Valid ? filtered : all;
     }
 
+    private void Stage(string msg)
+    {
+        if (Progress is null) return;
+        using var proc = System.Diagnostics.Process.GetCurrentProcess();
+        Progress($"{msg}, memory {proc.WorkingSet64 / 1048576.0:0} MB");
+    }
+
     private static float Median(List<float> v)
     {
         v.Sort();
@@ -688,6 +743,9 @@ internal sealed class ZoneExporter
         return result;
     }
 }
+
+/// <summary>Lightweight per-territory layout summary kept across zones.</summary>
+internal sealed record LayoutIndex(List<ExitInfo> Exits, Dictionary<uint, Vector3> InstancePositions);
 
 internal static class AdjacencyGraph
 {

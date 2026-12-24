@@ -81,7 +81,10 @@ internal static class Program
 
             Directory.CreateDirectory(outRoot);
             var source = new LuminaGameSource(data);
-            var exporter = new ZoneExporter(source, new LayoutReader(data), opt);
+            var exporter = new ZoneExporter(source, new LayoutReader(data), opt)
+            {
+                Progress = stage => { Console.WriteLine(); Console.WriteLine("      " + stage); Console.Out.Flush(); },
+            };
             var allById = all.ToDictionary(t => t.Id);
             var summaries = new List<ZoneSummary>();
 
