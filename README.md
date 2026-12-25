@@ -52,6 +52,16 @@ Full overworld export:
 git clone https://github.com/Aether-Engine-LCTS/etheirys-ffxiv-exporter.git; cd etheirys-ffxiv-exporter; dotnet run --project src/EtheirysExporter -c Release -- --out .\etheirys-export
 ~~~
 
+Batch export all 148 atlas zones into manageable per-expansion zips (~230-570 MB each, resumable with `--skip-existing`):
+
+~~~powershell
+.\scripts\export-by-expansion.ps1
+# or export specific expansions only:
+.\scripts\export-by-expansion.ps1 -Only arr,heavensward
+# or export one zip per region:
+.\scripts\export-by-region.ps1 -Only la-noscea
+~~~
+
 If auto-detect picks the wrong install, pass it explicitly:
 
 ~~~powershell
